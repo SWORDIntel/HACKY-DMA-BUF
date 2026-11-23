@@ -1,7 +1,7 @@
-# HACKY-DMA-BUF — Vulkan-to-GTK4 Zero-Copy Interop Methodology
+# HACKY-DMA-BUF — capability-driven Vulkan-to-GTK4 GPU interoperability
 
 Reusable reference implementation and methodology for presenting offscreen **Vulkan** frames inside
-**GTK4 / GSK** without CPU readback — including drivers/GPUs that lack
+**GTK4 / GSK** without CPU readback *where a verified GPU transport permits it* — including drivers/GPUs that lack
 `VK_EXT_external_memory_dma_buf` (e.g., legacy NVIDIA drivers) by bridging through **Vulkan
 `OPAQUE_FD` + `GL_EXT_memory_object_fd` + `GL_EXT_semaphore_fd` + `GdkGLTextureBuilder`**, with
 first-class `DMA-BUF` (`GdkDmabufTextureBuilder`) when available and automatic per-frame `Memory`
@@ -9,6 +9,27 @@ first-class `DMA-BUF` (`GdkDmabufTextureBuilder`) when available and automatic p
 
 Extracted and generalized from `/home/john/Documents/hax` after closing Phase 1 (`AT-02` /
 `W0`–`W5`) and Phase 2 (`AT-03` live X11 opaque-FD + OpenGL runtime switching).
+
+## Mission: keep capable hardware useful
+
+AI-driven hardware demand makes extending existing equipment's useful lifetime
+increasingly important. This project avoids assuming that an older or unusual GPU
+must be discarded because it lacks a specific modern interoperability extension.
+The contract is **capability negotiation, explicit ownership, verified pixels
+and truthful fallback**, not GPU-generation whitelists. The same method can
+help on older, embedded, virtual or professional hardware if the *actual*
+driver and consumer expose compatible capabilities.
+
+**Terminology matters:** Vulkan `OPAQUE_FD` external memory is **not** a DRM
+DMA-BUF. Importing a texture into GTK without CPU readback does not prove
+end-to-end zero-copy through the compositor or direct scanout. Supported
+transports and failure conditions must be established per host and session.
+See [the portability contract](docs/PORTABILITY.md).
+
+The existing GTX 750 result is a **documented GTK/X11 handoff**, not
+an accepted full Ghostty integration or a tested COSMIC/Wayland configuration.
+Scope and provenance are tracked separately in
+[the compatibility evidence guide](docs/COMPATIBILITY.md).
 
 ## 1. The Three-Tier Transport Hierarchy
 
@@ -130,3 +151,34 @@ cargo test --offline --manifest-path renderer/Cargo.toml --target-dir /tmp/hacky
 cc -std=c11 -Wall -Wextra -Werror probes/at02-nvidia-opaque-gl.c \
   $(pkg-config --cflags --libs gtk4 epoxy vulkan) -o /tmp/at02-nvidia-opaque-gl
 ```
+
+## 5. Portability, validation and contributions
+
+- [Portability contract](docs/PORTABILITY.md) — precise transport semantics,
+  security/lifetime invariants, and the difference between avoiding CPU
+  readback and end-to-end zero-copy.
+- [Compatibility evidence and record format](docs/COMPATIBILITY.md) —
+  evidence-scoped results, not a vendor support guarantee.
+- [Expansion roadmap](docs/ROADMAP.md) — compositor acceptance, typed
+  negotiation telemetry, portability to new consumers and benchmarking.
+- [Recorded hardware observations](docs/compatibility/) — currently the
+  dated GTX 750 GTK/X11 handoff only.
+
+The standard-library-only matrix tool turns independently contributed
+evidence records into a deterministic, reviewable table:
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 tools/interop_matrix.py --check docs/compatibility/*.json
+python3 tools/interop_matrix.py docs/compatibility/*.json
+```
+
+This utility validates the **records**, not GPU function or the truth of
+contributed evidence. Add separate records for separately verified capability,
+GTK handoff, full application and compositor scopes. Do not turn successful
+X11 results into inferred Wayland/other-compositor compatibility.
+
+The existing GPU renderer, C ABI, Ghostty downstream patchset and pinned
+upstream inputs are intentionally unchanged by the portability-documentation
+and evidence-recorder addition. The full integrated terminal acceptance gate
+remains open.

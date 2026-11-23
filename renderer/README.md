@@ -1,7 +1,7 @@
 # ARXANT Terminal offscreen renderer: narrow C ABI & Rust adapter
 
 This crate implements the narrow C ABI and offscreen rendering adapter foundation specified in
-[`docs/design/ARXANT_TERMINAL_LINUX_SPEC.md`](../../docs/design/ARXANT_TERMINAL_LINUX_SPEC.md)
+[terminal Linux specification](../docs/ARXANT_TERMINAL_LINUX_SPEC.md)
 §5.1–§5.4.
 
 ## Architecture
@@ -39,11 +39,13 @@ This crate implements the narrow C ABI and offscreen rendering adapter foundatio
     image mappings, oversized translucent rectangles, and larger batches retain CPU blending.
     GPU allocation failure also retries CPU composition before publishing a frame; device loss
     remains an error. Each draw still creates temporary Vulkan resources; this is not a qualified
-    high-performance renderer. Export remains a copied memory frame, not DMA-BUF. Zig/GTK now
-    retains a prospective DMA-BUF frame lease through GTK texture destruction and closes the
-    duplicated plane FDs before release. Rust still needs per-slot/per-generation exportable
-    Vulkan images, producer completion, compatible DRM format/modifier, and import-failure
-    memory fallback before publishing DMA-BUF frames.
+    high-performance renderer. **Historical note:** the original adapter exported copied
+    memory frames only. The current Vulkan and Surface sources also include conditional
+    per-slot DMA-BUF export and OPAQUE_FD_GL transports, with fallback when qualification
+    fails; this paragraph is not runtime acceptance evidence for those paths. The
+    producer-to-GTK handoff and full compositor presentation have separate test scopes.
+    See [portability](../docs/PORTABILITY.md) and
+    [recorded evidence](../docs/COMPATIBILITY.md).
 - **Resize and damage handling**:
   - Resizing increments `resize_generation`, purges obsolete ready frames of previous dimensions,
     and invalidates old-generation frame presentations.
@@ -55,18 +57,31 @@ This crate implements the narrow C ABI and offscreen rendering adapter foundatio
 
 ```sh
 # Build static library
-cargo build --manifest-path desktop/renderer/Cargo.toml --target-dir <build-dir>
+cargo build --manifest-path renderer/Cargo.toml --target-dir <build-dir>
 
 # Run Rust ABI & unit test suite
-cargo test --manifest-path desktop/renderer/Cargo.toml --target-dir <build-dir>
+cargo test --manifest-path renderer/Cargo.toml --target-dir <build-dir>
 
 # Compile and run C ABI integration test
-clang -std=c11 -Wall -Wextra -Werror -I desktop/renderer/include \
-  desktop/renderer/tests/test_c_abi.c \
+clang -std=c11 -Wall -Wextra -Werror -I renderer/include \
+  renderer/tests/test_c_abi.c \
   <build-dir>/debug/libarxant_renderer.a -lpthread -ldl -lm -o /tmp/test_c_abi
 /tmp/test_c_abi
 
 # Real GTK/X11 handoff: GPU glyph/image composition, red/green window pixels,
 # resize generations, and exact consumer-owned frame release
-DISPLAY="${DISPLAY:?X11 display required}" sh scripts/test_terminal_handoff.sh
+DISPLAY="${DISPLAY:?X11 display required}" sh ghostty-bridge/scripts/test_terminal_handoff.sh
 ```
+
+## Transport and proof boundary
+
+`renderer/src/vulkan.rs` and `renderer/src/surface.rs` implement conditional
+DMA-BUF and OPAQUE_FD_GL slot paths in addition to memory fallback. A route
+being implemented or selected does not prove a particular GPU successfully
+imports it. Test the live consumer, error cleanup, resize/lease ownership and
+presentation independently; record the outcome by exact GPU, driver and
+display-server scope in [the evidence matrix](../docs/COMPATIBILITY.md).
+
+An OPAQUE_FD_GL frame is imported into a consumer GL texture. It is not itself
+a DRM DMA-BUF suitable for a linux-dmabuf Wayland protocol submission, and
+zero CPU readback at this handoff is not proof of direct compositor scanout.

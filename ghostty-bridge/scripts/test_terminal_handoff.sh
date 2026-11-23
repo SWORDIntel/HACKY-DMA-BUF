@@ -2,7 +2,7 @@
 # Verify the renderer C ABI frame lease through a real GTK4 Wayland or X11 texture consumer.
 set -eu
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
     printf '%s\n' 'error: WAYLAND_DISPLAY or DISPLAY is required for the GTK handoff test' >&2
@@ -101,13 +101,13 @@ esac
 cc=${CC:-cc}
 mkdir -p "$build_dir"
 
-cargo build --offline --manifest-path desktop/renderer/Cargo.toml --target-dir "$cargo_target"
+cargo build --offline --manifest-path renderer/Cargo.toml --target-dir "$cargo_target"
 # pkg-config emits compiler arguments; intentional splitting preserves them as arguments.
 # shellcheck disable=SC2046,SC2086
 "$cc" -std=c11 -Wall -Wextra -Werror -Wno-error=deprecated-declarations \
     $(pkg-config --cflags $pkg_list) \
-    -Idesktop/renderer/include \
-    desktop/renderer/tests/gtk_x11_handoff.c \
+    -Irenderer/include \
+    renderer/tests/gtk_x11_handoff.c \
     "$cargo_target/debug/libarxant_renderer.a" \
     $(pkg-config --libs $pkg_list) -ldl -lpthread -lm \
     -o "$build_dir/gtk_x11_handoff"

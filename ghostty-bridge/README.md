@@ -1,9 +1,13 @@
 # ARXANT Terminal source foundation
 
-This directory is an **optional source foundation**, not a working desktop application. The
-Ghostty GTK/terminal-engine and Rio/Sugarloaf Vulkan renderer integration described in
-[`docs/design/ARXANT_TERMINAL_LINUX_SPEC.md`](../docs/design/ARXANT_TERMINAL_LINUX_SPEC.md)
-is not implemented. The ordinary `make` and install paths remain unchanged.
+This directory contains an **experimental downstream Ghostty integration**, including
+renderer/host patchsets, materialized Zig sources, staging scripts and tests.
+It is **not an accepted complete desktop application**: the standalone
+Vulkan-to-GTK handoff has a recorded X11 success, but a full integrated Ghostty
+launch and COSMIC/Wayland compositor presentation remain unverified.
+See [the Linux terminal specification](../docs/ARXANT_TERMINAL_LINUX_SPEC.md)
+and [the portability contract](../docs/PORTABILITY.md). The ordinary
+`make` and install paths remain unchanged.
 
 `upstream.lock.json` records exact source commits: ARXANT `9514eba5052dcb6bc11f476a79986d53d7708570`,
 Ghostty v1.4.0 `83fb95624b0439ee660c2679b43b38c8b63769cd`, and Rio v0.5.30
@@ -25,6 +29,14 @@ snapshots go under ignored `desktop/vendor/`, without `.git` metadata or populat
 Existing destinations are never overwritten; remove them manually if you intentionally need to
 rematerialize. Review upstream licenses and dependency requirements before redistributing or
 building derivative software.
+
+> **Standalone export note:** historical command examples below were copied
+> from an ARXANT checkout, where paths start with `desktop/` or
+> `docs/design/`. In this repository those items live under
+> `renderer/`, `ghostty-bridge/`, and `docs/`. Do not execute the
+> historical commands unmodified from this repository's root.
+> The working reference commands here are in the root README and
+> [compatibility guide](../docs/COMPATIBILITY.md).
 
 ## Offline checks of materialized trees
 
