@@ -1474,6 +1474,16 @@ impl VulkanContext {
         state.quarantine.is_halted()
     }
 
+    /// NVIDIA Vulkan on the Linux proprietary stack shares `libnvidia-glcore`
+    /// with the GL/EGL driver. Destroying Vulkan objects (notably readback
+    /// fences) while an NVIDIA EGL context is alive in the same process can
+    /// crash inside glcore; surfaces that only need the CPU/memory transport
+    /// are therefore composed on the host instead of on such a device.
+    pub fn is_nvidia_device(&self) -> bool {
+        let name = self.device_name.to_lowercase();
+        name.contains("nvidia") || name.contains("geforce") || name.contains("quadro")
+    }
+
     pub fn stats_snapshot(&self) -> VulkanStatsSnapshot {
         self.reap_submissions();
         let state = self

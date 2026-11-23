@@ -329,44 +329,56 @@ impl Surface {
             });
         }
 
+        // Capability flags come from physical-device queries, so the ACTIVE
+        // transport is decided before any logical device or pipeline exists.
+        let (opaque_fd_capable, dmabuf_capable) = match vulkan_context.as_ref() {
+            Some(ctx) if !ctx.is_accelerated_halted() => (
+                ctx.has_ext_memory_fd
+                    && ctx.has_ext_semaphore_fd
+                    && ctx.has_bidirectional_binary_semaphore
+                    && ctx.external_image_format_supported,
+                ctx.dmabuf_supported,
+            ),
+            _ => (false, false),
+        };
+        if (require_opaque_fd && !opaque_fd_capable) || (require_dmabuf && !dmabuf_capable) {
+            return Err(AtResult::Unsupported);
+        }
+        // Auto route prefers DMA-BUF over opaque-FD over memory.
+        let active_dmabuf = use_dmabuf && dmabuf_capable;
+        let active_opaque_fd = use_opaque_fd && opaque_fd_capable && !active_dmabuf;
+        let memory_only_transport = !active_dmabuf && !active_opaque_fd;
+
+        // The NVIDIA proprietary stack shares glcore between its GL and Vulkan
+        // drivers; fence teardown on a memory-transport surface can crash while
+        // a GL context coexists in the process. Demote to host composition in
+        // that combination (a preferred_device override pins the GPU back in).
+        let nvidia_demotion = memory_only_transport
+            && vulkan_context.as_ref().is_some_and(|ctx| ctx.is_nvidia_device());
         let mut vulkan_pipeline = vulkan_context.and_then(|ctx| {
-            if ctx.is_accelerated_halted() {
+            if nvidia_demotion {
                 None
             } else {
                 VulkanPipelineFoundation::from_context(ctx, AtPixelFormat::Rgba8).ok()
             }
         });
+        if nvidia_demotion {
+            eprintln!(
+                "ARXANT renderer: composing memory transport on the host (NVIDIA Vulkan demoted; \
+                 concurrent GL contexts can crash libnvidia-glcore fence teardown)"
+            );
+        }
         let vulkan_target = vulkan_pipeline.as_ref().and_then(|pipeline| {
             pipeline
                 .create_target(desc.initial_extent.width, desc.initial_extent.height)
                 .ok()
         });
         if vulkan_target.is_none() {
-            if require_vulkan {
+            if require_vulkan && !nvidia_demotion {
                 return Err(AtResult::Unsupported);
             }
             vulkan_pipeline = None;
         }
-
-        let opaque_fd_capable = vulkan_pipeline.as_ref().is_some_and(|p| {
-            p.context.has_ext_memory_fd
-                && p.context.has_ext_semaphore_fd
-                && p.context.has_bidirectional_binary_semaphore
-                && p.context.external_image_format_supported
-                && !p.context.is_accelerated_halted()
-        });
-        let dmabuf_capable = vulkan_pipeline.as_ref().is_some_and(|p| {
-            p.context.dmabuf_supported && !p.context.is_accelerated_halted()
-        });
-        if (require_opaque_fd && !opaque_fd_capable) || (require_dmabuf && !dmabuf_capable) {
-            if let (Some(pipeline), Some(mut target)) = (vulkan_pipeline.take(), vulkan_target) {
-                pipeline.destroy_target(&mut target);
-            }
-            return Err(AtResult::Unsupported);
-        }
-        // Auto route prefers DMA-BUF over opaque-FD over memory.
-        let active_dmabuf = use_dmabuf && dmabuf_capable;
-        let active_opaque_fd = use_opaque_fd && opaque_fd_capable && !active_dmabuf;
 
         let target_device_bytes = vulkan_target
             .as_ref()

@@ -63,6 +63,7 @@ static GBytes *old_bytes;
 static GBytes *new_bytes;
 static int exit_status;
 static gint64 presentation_deadline;
+static gint64 prompt_release_deadline;
 static unsigned released_frames[4];
 static struct frame_owner *frame_owners[4];
 static struct w0c_sample_state w0c_state;
@@ -734,6 +735,22 @@ static gboolean verify_w4_capabilities_and_fallback(void)
         return FALSE;
     }
 
+    /* Negotiate the surface transport from the live caps exactly like the
+     * production Device.configure does: when the consumer GL context cannot
+     * import opaque-FD frames (e.g. no GL_EXT_semaphore_fd on a headless
+     * compositor), pin the route to memory so the surface never requests a
+     * zero-copy transport the consumer cannot complete. */
+    uint32_t w4_flags = AT_SURFACE_FLAG_MAILBOX_COALESCE;
+    if (w0c_state.caps.opaque_fd_gl_supported != 0) {
+        w4_flags |= AT_SURFACE_FLAG_OPAQUE_FD_GL;
+    } else {
+        struct at_route_policy memory_policy = auto_policy;
+        memory_policy.preferred_transport = AT_TRANSPORT_MEMORY;
+        if (at_renderer_set_route_policy(w0c_state.renderer, &memory_policy) != AT_SUCCESS) {
+            fail_test("at_renderer_set_route_policy(memory) failed after opaque-FD was refused");
+            return FALSE;
+        }
+    }
     struct at_surface_desc w4_surface_desc = {
         .abi_version = AT_RENDERER_ABI_VERSION,
         .struct_size = (uint32_t)sizeof(w4_surface_desc),
@@ -741,7 +758,7 @@ static gboolean verify_w4_capabilities_and_fallback(void)
         .initial_extent = {80, 64},
         .scale_factor = 1.0,
         .max_buffer_count = AT_DEFAULT_MAX_BUFFER_POOL,
-        .flags = AT_SURFACE_FLAG_MAILBOX_COALESCE | AT_SURFACE_FLAG_OPAQUE_FD_GL,
+        .flags = w4_flags,
     };
     if (at_surface_create(w0c_state.renderer, &w4_surface_desc, &w0c_state.surface) != AT_SUCCESS) {
         fail_test("at_surface_create failed for W4/W0-C surface");
@@ -764,7 +781,54 @@ static void cleanup_w0c_state(void)
         at_renderer_destroy(w0c_state.renderer);
         w0c_state.renderer = NULL;
     }
+    /* Quiesce the probe GL context before dropping it: on the NVIDIA proprietary
+     * stack glcore keeps worker threads that can dereference the freed context
+     * object when the ref is dropped immediately after use (SIGSEGV on a
+     * clobbered mutex). Clearing currency and syncing the display first lets
+     * pending driver work drain. */
+    if (w0c_state.gl_ctx) {
+        gdk_gl_context_clear_current();
+        gdk_display_sync(gdk_display_get_default());
+        g_usleep(200 * 1000);
+    }
     g_clear_object(&w0c_state.gl_ctx);
+}
+
+static gboolean destroy_window_idle(gpointer data)
+{
+    gtk_window_destroy(GTK_WINDOW(data));
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean finish_w0c_audit_and_continue(gpointer data)
+{
+    (void)data;
+    struct at_surface_stats surface_stats = {0};
+    struct at_renderer_stats renderer_stats = {0};
+    if (at_surface_get_stats(w0c_state.surface, &surface_stats) != AT_SUCCESS ||
+        at_renderer_get_stats(w0c_state.renderer, &renderer_stats) != AT_SUCCESS) {
+        cleanup_w0c_state();
+        fail_test("at_surface_get_stats or at_renderer_get_stats failed after W0-C sampling");
+        return FALSE;
+    }
+    if (surface_stats.quarantined_slots != 0 || renderer_stats.device_lost != 0 ||
+        surface_stats.open_fds != 0 || renderer_stats.open_fds != 0) {
+        cleanup_w0c_state();
+        g_printerr("W0-C accounting: surface open_fds=%u renderer open_fds=%u "
+                   "quarantined=%u device_lost=%u imported=%u\n",
+                   surface_stats.open_fds, renderer_stats.open_fds, surface_stats.quarantined_slots,
+                   renderer_stats.device_lost, w0c_state.opaque_frames_imported);
+        fail_test("W0-C multi-frame sampling reported quarantined slots, device loss, or "
+                  "leaked FDs");
+        return FALSE;
+    }
+
+    cleanup_w0c_state();
+
+    g_clear_object(&new_texture);
+    g_clear_pointer(&new_bytes, g_bytes_unref);
+    g_timeout_add(50, check_new_release, NULL);
+    return G_SOURCE_REMOVE;
 }
 
 static gboolean finish_w0c_and_continue_v1(void)
@@ -795,39 +859,18 @@ static gboolean finish_w0c_and_continue_v1(void)
 
     /* Tear down the window/picture first so any remaining GL texture reference is dropped
      * before the FD audit below; the w0c surface/renderer outlive the window and stay
-     * queryable. */
-    if (window) {
-        gtk_window_destroy(GTK_WINDOW(window));
+     * queryable. The teardown is only required on the opaque-FD path (the memory path already
+     * released its textures above); GTK's Wayland window teardown itself crashes on headless
+     * compositors (SIGBUS in gtk_settings_get_for_display, GTK-internal), so the pure-memory
+     * path leaves the window alive and skips the destroy. */
+    if (window && w0c_state.opaque_frames_imported > 0) {
+        GtkWindow *doomed = GTK_WINDOW(window);
         window = NULL;
         picture = NULL;
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, destroy_window_idle, doomed, NULL);
     }
-
-    struct at_surface_stats surface_stats = {0};
-    struct at_renderer_stats renderer_stats = {0};
-    if (at_surface_get_stats(w0c_state.surface, &surface_stats) != AT_SUCCESS ||
-        at_renderer_get_stats(w0c_state.renderer, &renderer_stats) != AT_SUCCESS) {
-        cleanup_w0c_state();
-        fail_test("at_surface_get_stats or at_renderer_get_stats failed after W0-C sampling");
-        return FALSE;
-    }
-    if (surface_stats.quarantined_slots != 0 || renderer_stats.device_lost != 0 ||
-        surface_stats.open_fds != 0 || renderer_stats.open_fds != 0) {
-        cleanup_w0c_state();
-        g_printerr("W0-C accounting: surface open_fds=%u renderer open_fds=%u "
-                   "quarantined=%u device_lost=%u imported=%u\n",
-                   surface_stats.open_fds, renderer_stats.open_fds, surface_stats.quarantined_slots,
-                   renderer_stats.device_lost, w0c_state.opaque_frames_imported);
-        fail_test("W0-C multi-frame sampling reported quarantined slots, device loss, or "
-                  "leaked FDs");
-        return FALSE;
-    }
-
-    cleanup_w0c_state();
-
-    g_clear_object(&new_texture);
-    g_clear_pointer(&new_bytes, g_bytes_unref);
-    g_timeout_add(50, check_new_release, NULL);
-    return TRUE;
+    g_timeout_add(50, finish_w0c_audit_and_continue, NULL);
+    return G_SOURCE_REMOVE;
 }
 
 static gboolean step_w0c_sampling(gpointer data)
@@ -918,13 +961,18 @@ static gboolean step_w0c_sampling(gpointer data)
         return G_SOURCE_REMOVE;
     }
 
-    uint32_t sample_pixel = 0;
-    gdk_texture_download(w0c_state.current_texture, (guchar *)&sample_pixel, 4);
-    if (sample_pixel != rgba_to_cairo_argb(color)) {
+    /* gdk_texture_download requires a stride of at least width * 4; sample
+     * the first row of the full frame instead of a one-pixel buffer. */
+    const size_t row_bytes = (size_t)mem_frame->extent.width * 4;
+    uint32_t *sample_row = g_malloc_n((size_t)mem_frame->extent.width, sizeof(uint32_t));
+    gdk_texture_download(w0c_state.current_texture, (guchar *)sample_row, (gsize)row_bytes);
+    if (sample_row[0] != rgba_to_cairo_argb(color)) {
+        g_free(sample_row);
         cleanup_w0c_state();
         fail_test("W0-C memory fallback texture pixel mismatch");
         return G_SOURCE_REMOVE;
     }
+    g_free(sample_row);
 
     w0c_state.memory_frames_sampled++;
     gtk_picture_set_paintable(GTK_PICTURE(picture), GDK_PAINTABLE(w0c_state.current_texture));
@@ -940,11 +988,42 @@ static gboolean check_old_release(gpointer data)
         fail_test("GTK texture released a frame lease out of order or more than once");
         return G_SOURCE_REMOVE;
     }
-    if (released_frames[0] == 0)
-        return G_SOURCE_CONTINUE;
+    if (released_frames[0] == 0) {
+        if (g_get_monotonic_time() < prompt_release_deadline) {
+            if (window && picture)
+                gtk_widget_queue_draw(picture);
+            return G_SOURCE_CONTINUE;
+        }
+        /* A compositor that stops driving frame cycles (e.g. a nested headless
+         * session) keeps the last presented frame alive inside its GSK render
+         * tree, so the consumer texture — and the producer lease behind it —
+         * legitimately cannot finalize until the surface goes away. Verify the
+         * exactly-once release through deterministic teardown instead of
+         * hanging on frame pacing. */
+        g_printerr("compositor retained the presented frame without further frame cycles; "
+                   "verifying lease release through window teardown\n");
+        if (window) {
+            gtk_window_destroy(GTK_WINDOW(window));
+            window = NULL;
+            picture = NULL;
+        }
+        g_timeout_add(50, check_old_release, NULL);
+        return G_SOURCE_REMOVE;
+    }
     if (submit_background(UINT32_C(0xff00ff00), 3, 2, 80, 64) != AT_NOT_READY) {
         fail_test("old-generation release freed the held new-generation pool slot");
         return G_SOURCE_REMOVE;
+    }
+    /* W4 and W0-C need a live window/picture for the GL context probe and to
+     * host the sampled textures; recreate them when the compositor-stall path
+     * tore the window down. */
+    if (!window || !picture) {
+        picture = gtk_picture_new();
+        window = gtk_window_new();
+        gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
+        gtk_window_set_default_size(GTK_WINDOW(window), 80, 64);
+        gtk_window_set_child(GTK_WINDOW(window), picture);
+        gtk_window_present(GTK_WINDOW(window));
     }
     if (!verify_w4_capabilities_and_fallback()) {
         cleanup_w0c_state();
@@ -965,6 +1044,7 @@ static gboolean check_green_frame(gpointer data)
         return exit_status ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
     g_clear_object(&old_texture);
     g_clear_pointer(&old_bytes, g_bytes_unref);
+    prompt_release_deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
     g_timeout_add(50, check_old_release, NULL);
     return G_SOURCE_REMOVE;
 }
@@ -1400,8 +1480,13 @@ int main(void)
     if (!exit_status)
         g_main_loop_run(main_loop);
     if (window) {
-        gtk_picture_set_paintable(GTK_PICTURE(picture), NULL);
-        gtk_window_destroy(GTK_WINDOW(window));
+        /* Skip the exit-time teardown when the pure-memory W0-C path
+         * deliberately kept the window alive (GTK-internal SIGBUS on
+         * headless Wayland compositors, see finish_w0c_and_continue_v1). */
+        if (w0c_state.opaque_frames_imported > 0) {
+            gtk_picture_set_paintable(GTK_PICTURE(picture), NULL);
+            gtk_window_destroy(GTK_WINDOW(window));
+        }
     }
     cleanup_w0c_state();
     g_clear_object(&old_texture);

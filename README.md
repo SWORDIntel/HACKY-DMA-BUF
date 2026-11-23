@@ -112,6 +112,24 @@ Any team reusing this pattern on Linux/GTK4 should keep these verified invariant
    - A **runtime capability probe must be a throwaway handle** created and destroyed on the
      caller's own thread (`defer at_renderer_destroy`), never stored into the real device — that
      keeps the probe legal from the UI thread without violating handle ownership.
+8. **Demote memory-only transport to host composition on NVIDIA devices.**
+   - On the NVIDIA proprietary Linux stack, `libnvidia-glcore` is shared between the GL/EGL and
+     Vulkan drivers. Destroying Vulkan objects (notably readback fences in
+     `render_layers_clipped`) while any GL context lives in the process segfaults inside glcore.
+   - `Surface::new_for_renderer` computes the ACTIVE transport from physical-device capability
+     flags first and, when the active transport is memory-only AND `is_nvidia_device()`, skips
+     pipeline creation entirely (host composition) — verified by
+     `test_nvidia_memory_transport_demotes_to_host_composition` (52 Rust tests). Zero-copy
+     transports (opaque-FD / DMA-BUF) on NVIDIA are unaffected, and `preferred_device` pins a
+     GPU back in.
+9. **Compositors may stall frame pacing; never assume prompt lease release.**
+   - A compositor that stops driving frame cycles (e.g. nested `kwin_wayland --virtual`) keeps
+     the last presented frame alive inside GSK's render tree, so the consumer texture and the
+     producer lease behind it legitimately cannot finalize until the surface is torn down.
+   - The GTK handoff test bounds the prompt-release wait and falls back to deterministic
+     teardown-release verification; production absorbs the same retention via the 3-slot pool
+     and teardown quarantine. Negotiate the surface transport from the live capability query
+     (memory when `GL_EXT_semaphore_fd` is absent) instead of hard-coding zero-copy flags.
 
 ## 3. Repository Contents
 

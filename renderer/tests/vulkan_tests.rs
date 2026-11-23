@@ -367,6 +367,81 @@ fn test_selected_vulkan_device_requires_1_3() {
 }
 
 #[test]
+fn test_nvidia_memory_transport_demotes_to_host_composition() {
+    use arxant_renderer::{
+        at_frame_release, at_renderer_create, at_renderer_destroy, at_renderer_get_stats,
+        at_surface_create, at_surface_destroy, at_surface_poll_frame, at_surface_submit,
+        AtExportedFrame, AtRenderer, AtResult, AtSurface, AT_RENDERER_ABI_VERSION,
+        AT_SURFACE_FLAG_MAILBOX_COALESCE,
+    };
+    let context = match VulkanContext::new(None) {
+        Ok(context) => context,
+        Err(_) => return, // no Vulkan device: nothing to verify
+    };
+    if !context.is_nvidia_device() {
+        return; // the glcore hazard only exists on the NVIDIA proprietary stack
+    }
+
+    unsafe {
+        let mut renderer: *mut AtRenderer = std::ptr::null_mut();
+        let rdesc = AtRendererDesc {
+            abi_version: AT_RENDERER_ABI_VERSION,
+            struct_size: std::mem::size_of::<AtRendererDesc>() as u32,
+            flags: 0,
+            _reserved: 0,
+            preferred_device: std::ptr::null(),
+        };
+        assert_eq!(at_renderer_create(&rdesc, &mut renderer), AtResult::Success);
+        let sdesc = AtSurfaceDesc {
+            abi_version: AT_RENDERER_ABI_VERSION,
+            struct_size: std::mem::size_of::<AtSurfaceDesc>() as u32,
+            surface_id: 77,
+            initial_extent: AtExtent { width: 4, height: 4 },
+            scale_factor: 1.0,
+            max_buffer_count: 1,
+            flags: AT_SURFACE_FLAG_MAILBOX_COALESCE,
+        };
+        let mut surface: *mut AtSurface = std::ptr::null_mut();
+        assert_eq!(at_surface_create(renderer, &sdesc, &mut surface), AtResult::Success);
+
+        let bg = AtBgRect {
+            rect: AtRect { x: 0, y: 0, width: 4, height: 4 },
+            color_rgba: 0xFF112233,
+        };
+        let batch = AtDrawBatch {
+            abi_version: AT_RENDERER_ABI_VERSION,
+            struct_size: std::mem::size_of::<AtDrawBatch>() as u32,
+            sequence: 0,
+            resize_generation: 1,
+            clip_rect: AtRect { x: 0, y: 0, width: 4, height: 4 },
+            bg_rect_count: 1,
+            bg_rects: &bg,
+            text_run_count: 0,
+            text_runs: std::ptr::null(),
+            image_run_count: 0,
+            image_runs: std::ptr::null(),
+            damage_count: 0,
+            damage_rects: std::ptr::null(),
+        };
+        assert_eq!(at_surface_submit(surface, &batch), AtResult::Success);
+        let mut frame = std::mem::zeroed::<AtExportedFrame>();
+        assert_eq!(at_surface_poll_frame(surface, &mut frame), AtResult::Success);
+        assert!(!frame.memory_pixels.is_null());
+        // Demoted: the host composed the frame, so the NVIDIA device was never
+        // handed a pipeline or any device memory.
+        let mut stats = AtRendererStats::default();
+        assert_eq!(at_renderer_get_stats(renderer, &mut stats), AtResult::Success);
+        assert_eq!(
+            stats.device_bytes_allocated, 0,
+            "NVIDIA memory transport must not build a GPU pipeline"
+        );
+        at_frame_release(&mut frame);
+        at_surface_destroy(surface);
+        at_renderer_destroy(renderer);
+    }
+}
+
+#[test]
 fn test_unsupported_vulkan_keeps_memory_fallback_but_rejects_required_vulkan() {
     match VulkanContext::new(None) {
         Err(AtResult::Unsupported) => {}
