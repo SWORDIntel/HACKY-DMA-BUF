@@ -208,6 +208,140 @@ fn handles_reject_non_creator_thread_without_losing_owner_access() {
     }
 }
 
+/// The exact failure this guards: a renderer/surface pair built on the UI
+/// thread and then driven from the render worker resigns every frame.
+///
+/// Handles are bound to their creating thread, so a surface created before the
+/// worker starts (or on any thread other than the one that will draw) returns
+/// `AtResult::InvalidArgument` from every later resize/submit/poll — the
+/// terminal opens but never paints. Both directions are pinned here: the
+/// wrong-thread arrangement must fail closed, and a worker-owned arrangement
+/// must succeed, which is why `Arxant.threadEnter` creates the pair.
+#[test]
+fn surface_built_before_worker_rejects_worker_driven_frames() {
+    unsafe {
+        // "Created before the worker started": both handles live on this thread.
+        let mut renderer = ptr::null_mut();
+        assert_eq!(
+            at_renderer_create(&renderer_desc(), &mut renderer),
+            AtResult::Success
+        );
+        let mut surface = ptr::null_mut();
+        assert_eq!(
+            at_surface_create(renderer, &surface_desc(), &mut surface),
+            AtResult::Success
+        );
+
+        // The render worker may only observe and refuse; it takes addresses so
+        // the creator keeps the real handles.
+        let renderer_addr = renderer as usize;
+        let surface_addr = surface as usize;
+        std::thread::spawn(move || {
+            let _renderer = renderer_addr as *mut AtRenderer;
+            let surface = surface_addr as *mut AtSurface;
+
+            // Every frame-driving call must fail closed rather than draw into
+            // another thread's device state.
+            assert_eq!(
+                at_surface_resize(
+                    surface,
+                    &AtExtent {
+                        width: 4,
+                        height: 4
+                    }
+                ),
+                AtResult::InvalidArgument
+            );
+            assert_eq!(
+                at_surface_submit(surface, &draw_batch()),
+                AtResult::InvalidArgument
+            );
+            let mut frame = std::mem::zeroed::<AtExportedFrame>();
+            assert_eq!(
+                at_surface_poll_frame(surface, &mut frame),
+                AtResult::InvalidArgument
+            );
+            // A refused poll must not hand out a lease the worker could leak.
+            assert!(frame.release.is_none());
+            assert!(frame.user_data.is_null());
+            let mut opaque = std::mem::zeroed::<AtOpaqueFdGlDesc>();
+            assert_eq!(
+                at_surface_poll_opaque_fd_frame(surface, &mut opaque),
+                AtResult::InvalidArgument
+            );
+            // Refused before any lease existed, so the descriptor is untouched.
+            assert!(opaque._internal_handle.is_null());
+            assert!(opaque.consumer_sync_fd <= 0);
+            assert!(opaque.producer_sync_fd <= 0);
+        })
+        .join()
+        .unwrap();
+
+        // The creator is untouched by the refusals and can still drive frames.
+        assert_eq!(
+            at_surface_resize(
+                surface,
+                &AtExtent {
+                    width: 2,
+                    height: 2
+                }
+            ),
+            AtResult::Success
+        );
+        assert_eq!(at_surface_submit(surface, &draw_batch()), AtResult::Success);
+        let mut frame = std::mem::zeroed::<AtExportedFrame>();
+        assert_eq!(
+            at_surface_poll_frame(surface, &mut frame),
+            AtResult::Success
+        );
+        at_frame_release(&mut frame);
+        at_surface_destroy(surface);
+        at_renderer_destroy(renderer);
+    }
+}
+
+/// The supported arrangement: one thread owns the whole handle lifecycle, which
+/// is what the render worker does in `Arxant.threadEnter`/`threadExit`.
+#[test]
+fn worker_owned_lifecycle_creates_and_draws_on_one_thread() {
+    std::thread::spawn(|| unsafe {
+        let mut renderer = ptr::null_mut();
+        assert_eq!(
+            at_renderer_create(&renderer_desc(), &mut renderer),
+            AtResult::Success
+        );
+        let mut surface = ptr::null_mut();
+        assert_eq!(
+            at_surface_create(renderer, &surface_desc(), &mut surface),
+            AtResult::Success
+        );
+        assert_eq!(
+            at_surface_resize(
+                surface,
+                &AtExtent {
+                    width: 3,
+                    height: 2
+                }
+            ),
+            AtResult::Success
+        );
+        assert_eq!(at_surface_submit(surface, &draw_batch()), AtResult::Success);
+        let mut frame = std::mem::zeroed::<AtExportedFrame>();
+        assert_eq!(
+            at_surface_poll_frame(surface, &mut frame),
+            AtResult::Success
+        );
+        assert_eq!(frame.extent.width, 3);
+        assert_eq!(frame.extent.height, 2);
+        at_frame_release(&mut frame);
+        // Teardown order the worker uses: surface before renderer.
+        at_surface_destroy(surface);
+        at_renderer_destroy(renderer);
+    })
+    .join()
+    .unwrap();
+}
+
 #[test]
 fn leased_frame_can_be_released_from_consumer_thread() {
     unsafe {
