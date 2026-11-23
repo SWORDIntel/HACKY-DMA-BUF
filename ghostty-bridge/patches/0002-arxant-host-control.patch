@@ -1,0 +1,2387 @@
+diff --git a/src/apprt/gtk/arxant_host.zig b/src/apprt/gtk/arxant_host.zig
+new file mode 100644
+index 0000000..caac383
+--- /dev/null
++++ b/src/apprt/gtk/arxant_host.zig
+@@ -0,0 +1,1490 @@
++//! GTK-owned ARXANT terminal host control server.
++//!
++//! The host owns its identity: the instance/session identifiers, the pane grant
++//! table, the launch registry, and the private socket path are all minted here.
++//! Child PTYs only receive the environment `src/terminal/fork_launch.c` expects
++//! (socket, instance, generation, session, pane, token, and for launched fork
++//! tabs the launch id/nonce). No PTY value and no request field selects host
++//! identity, and a pane is only addressable through its own grant token.
++//!
++//! All GTK-facing callbacks run through `terminal_host_gtk_bridge`, which
++//! marshals them onto the main context; `attach_launch`/`launch_status` run
++//! directly on the server thread and only touch the thread-safe launch registry.
++
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const glib = @import("glib");
++const global = @import("../../global.zig");
++
++const log = std.log.scoped(.arxant_host);
++
++/// Mirrors `struct terminal_host_launch_status` (terminal/host_launch.h).
++pub const LaunchStatus = extern struct {
++    state: c_int,
++    launch_id: [128]u8,
++    child_session: [128]u8,
++    attached_session: [128]u8,
++};
++
++/// Mirrors `enum terminal_host_launch_state`.
++const LaunchState = enum(c_int) {
++    pending = 0,
++    attached = 1,
++    expired = 2,
++    cancelled = 3,
++};
++
++/// Mirrors `struct terminal_host_dispatch_ops` (terminal/host_dispatch.h).
++/// Field order and the two booleans between the pointers are part of the C ABI.
++pub const DispatchOps = extern struct {
++    cancel_active: ?*const fn (?*anyopaque) callconv(.c) void = null,
++    hello: ?*const fn (
++        ?*anyopaque,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++    attach_launch: ?*const fn (
++        ?*anyopaque,
++        [*:0]const u8,
++        [*:0]const u8,
++        [*:0]const u8,
++        i32,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++    launch_status: ?*const fn (
++        ?*anyopaque,
++        [*:0]const u8,
++        u32,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++    create_tab: bool = false,
++    create_split: bool = false,
++    create_window: bool = false,
++    create_pane: ?*const fn (
++        ?*anyopaque,
++        [*:0]const u8,
++        [*:0]const u8,
++        [*:0]const u8,
++        *const json.Json,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++    control_pane: ?*const fn (
++        ?*anyopaque,
++        [*:0]const u8,
++        [*:0]const u8,
++        [*:0]const u8,
++        *const json.Json,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++    send_input: ?*const fn (
++        ?*anyopaque,
++        [*:0]const u8,
++        [*:0]const u8,
++        *const json.Json,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++    capture: ?*const fn (
++        ?*anyopaque,
++        [*:0]const u8,
++        [*:0]const u8,
++        *const json.Json,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++    set_status: ?*const fn (
++        ?*anyopaque,
++        [*:0]const u8,
++        [*:0]const u8,
++        *const json.Json,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++    query_events: ?*const fn (
++        ?*anyopaque,
++        [*:0]const u8,
++        [*:0]const u8,
++        u64,
++        usize,
++        *?*json.Json,
++        *?[*:0]u8,
++        *?[*:0]u8,
++    ) callconv(.c) c_int = null,
++};
++
++extern fn malloc(size: usize) callconv(.c) ?*anyopaque;
++extern fn free(ptr: ?*anyopaque) callconv(.c) void;
++extern fn mkdir(path: [*:0]const u8, mode: c_uint) callconv(.c) c_int;
++extern fn chmod(path: [*:0]const u8, mode: c_uint) callconv(.c) c_int;
++extern fn rmdir(path: [*:0]const u8) callconv(.c) c_int;
++extern fn getpid() callconv(.c) c_int;
++extern fn geteuid() callconv(.c) c_uint;
++
++/// The subset of the jansson ABI the callbacks need. `json_decref` is a static
++/// inline in jansson.h, so owned objects are released with `json_delete`, which
++/// is the same operation at refcount 1. A result handed back through
++/// `out_result` transfers its single reference to the dispatcher.
++const json = struct {
++    pub const Json = opaque {};
++
++    extern fn json_object() callconv(.c) ?*Json;
++    extern fn json_array() callconv(.c) ?*Json;
++    extern fn json_stringn(value: [*]const u8, len: usize) callconv(.c) ?*Json;
++    extern fn json_integer(value: i64) callconv(.c) ?*Json;
++    extern fn json_true() callconv(.c) ?*Json;
++    extern fn json_false() callconv(.c) ?*Json;
++    extern fn json_object_set_new(
++        object: *Json,
++        key: [*:0]const u8,
++        value: ?*Json,
++    ) callconv(.c) c_int;
++    extern fn json_array_append_new(array: *Json, value: ?*Json) callconv(.c) c_int;
++    extern fn json_object_get(object: *const Json, key: [*:0]const u8) callconv(.c) ?*Json;
++    extern fn json_string_value(value: ?*const Json) callconv(.c) ?[*:0]const u8;
++    extern fn json_integer_value(value: ?*const Json) callconv(.c) i64;
++    extern fn json_delete(value: ?*Json) callconv(.c) void;
++
++    // `json_is_string` is a header macro, so test through the exported accessor,
++    // which returns NULL for a NULL or non-string node.
++    fn json_is_string(value: ?*const Json) c_int {
++        return @intFromBool(json_string_value(value) != null);
++    }
++
++    fn jsonType(value: ?*const Json) ?c_int {
++        const Header = extern struct { type: c_int, refcount: usize };
++        const hdr: *const Header = @ptrCast(@alignCast(value orelse return null));
++        return hdr.type;
++    }
++
++    // `json_is_integer` / `json_is_null` are header macros inspecting
++    // `json_t.type` (`JSON_INTEGER = 3`, `JSON_NULL = 7` in jansson.h).
++    fn json_is_integer(value: ?*const Json) bool {
++        return (jsonType(value) orelse return false) == 3;
++    }
++
++    fn json_is_null(value: ?*const Json) bool {
++        return (jsonType(value) orelse return false) == 7;
++    }
++
++    fn string(value: []const u8) ?*Json {
++        const ptr: [*]const u8 = if (value.len == 0) "" else value.ptr;
++        return json_stringn(ptr, value.len);
++    }
++
++    /// A partially built object or array that frees itself unless ownership is
++    /// released to the dispatcher.
++    const Builder = struct {
++        root: ?*Json = null,
++
++        fn object() Builder {
++            return .{ .root = json_object() };
++        }
++
++        fn array() Builder {
++            return .{ .root = json_array() };
++        }
++
++        fn ok(self: Builder) bool {
++            return self.root != null;
++        }
++
++        /// Takes ownership of `value` on success.
++        fn set(self: Builder, key: [*:0]const u8, value: ?*Json) Builder {
++            const root = self.root orelse {
++                json_delete(value);
++                return self;
++            };
++            if (value == null or json_object_set_new(root, key, value) != 0) {
++                json_delete(value);
++                json_delete(root);
++                return .{};
++            }
++            return self;
++        }
++
++        /// Takes ownership of `value` on success.
++        fn append(self: Builder, value: ?*Json) Builder {
++            const root = self.root orelse {
++                json_delete(value);
++                return self;
++            };
++            if (value == null or json_array_append_new(root, value) != 0) {
++                json_delete(value);
++                json_delete(root);
++                return .{};
++            }
++            return self;
++        }
++
++        /// Hand the single reference to the dispatcher.
++        fn release(self: Builder) ?*Json {
++            return self.root;
++        }
++
++        fn discard(self: Builder) void {
++            json_delete(self.root);
++        }
++    };
++};
++
++const host_c = struct {
++    extern fn terminal_host_grants_new(
++        instance: [*:0]const u8,
++        owner: c_uint,
++        generation: u64,
++    ) callconv(.c) ?*anyopaque;
++    extern fn terminal_host_grants_free(grants: ?*anyopaque) callconv(.c) void;
++    extern fn terminal_host_grant(
++        grants: *anyopaque,
++        session: [*:0]const u8,
++        pane: [*:0]const u8,
++    ) callconv(.c) u64;
++    extern fn terminal_host_grant_revoke(
++        grants: *anyopaque,
++        session: [*:0]const u8,
++        pane: [*:0]const u8,
++        token: u64,
++    ) callconv(.c) bool;
++
++    extern fn terminal_host_launch_registry_new() callconv(.c) ?*anyopaque;
++    extern fn terminal_host_launch_registry_cancel(registry: ?*anyopaque) callconv(.c) void;
++    extern fn terminal_host_launch_registry_free(registry: ?*anyopaque) callconv(.c) void;
++    extern fn terminal_host_launch_create(
++        registry: *anyopaque,
++        launch_id: [*:0]const u8,
++        child_session: [*:0]const u8,
++        ttl_ms: u32,
++        nonce: [*]u8,
++    ) callconv(.c) c_int;
++    extern fn terminal_host_launch_set_foreground_group(
++        registry: *anyopaque,
++        launch_id: [*:0]const u8,
++        foreground_pgid: i32,
++    ) callconv(.c) c_int;
++    extern fn terminal_host_launch_child_exited(
++        registry: *anyopaque,
++        launch_id: [*:0]const u8,
++    ) callconv(.c) c_int;
++    extern fn terminal_host_launch_attach(
++        registry: *anyopaque,
++        launch_id: [*:0]const u8,
++        child_session: [*:0]const u8,
++        nonce: [*:0]const u8,
++        peer_pid: i32,
++    ) callconv(.c) c_int;
++    extern fn terminal_host_launch_wait_status(
++        registry: *anyopaque,
++        launch_id: [*:0]const u8,
++        wait_ms: u32,
++        status: *LaunchStatus,
++    ) callconv(.c) c_int;
++    extern fn terminal_host_launch_cancel(
++        registry: *anyopaque,
++        launch_id: [*:0]const u8,
++    ) callconv(.c) c_int;
++
++    extern fn terminal_host_dispatch_new(
++        instance: [*:0]const u8,
++        generation: u64,
++        grants: *anyopaque,
++        ops: *const DispatchOps,
++        user_data: ?*anyopaque,
++    ) callconv(.c) ?*anyopaque;
++    extern fn terminal_host_dispatch_free(dispatch: ?*anyopaque) callconv(.c) void;
++
++    extern fn terminal_host_gtk_bridge_new(
++        context: ?*anyopaque,
++        host_session: [*:0]const u8,
++        host_ops: *const DispatchOps,
++        user_data: ?*anyopaque,
++        timeout_ms: c_uint,
++    ) callconv(.c) ?*anyopaque;
++    extern fn terminal_host_gtk_bridge_dispatch_ops(
++        bridge: *anyopaque,
++    ) callconv(.c) ?*const DispatchOps;
++    extern fn terminal_host_gtk_bridge_cancel(bridge: ?*anyopaque) callconv(.c) void;
++    extern fn terminal_host_gtk_bridge_free(bridge: ?*anyopaque) callconv(.c) void;
++
++    extern fn terminal_host_server_start(
++        socket_path: [*:0]const u8,
++        attached_session: [*:0]const u8,
++        dispatch: *anyopaque,
++    ) callconv(.c) ?*anyopaque;
++    extern fn terminal_host_server_stop(server: ?*anyopaque) callconv(.c) void;
++};
++
++/// Which GTK pane creation the request asked for.
++pub const PaneKind = enum { tab, split, window };
++
++/// Bounded plain-text capture returned by `Hooks.capture`.
++pub const CaptureResult = struct {
++    text: []u8,
++    truncated: bool,
++};
++
++/// Callbacks implemented by the GTK layer. Every one runs on the main context.
++pub const Hooks = struct {
++    user_data: ?*anyopaque = null,
++    /// Create a tab/split/window whose pane identity is `pane`.
++    create: *const fn (?*anyopaque, PaneKind, []const u8) bool,
++    /// Send text to the pane's PTY; false when the pane is gone or read-only.
++    send_input: *const fn (?*anyopaque, []const u8, []const u8) bool,
++    focus: *const fn (?*anyopaque, []const u8) void,
++    close: *const fn (?*anyopaque, []const u8) bool,
++    rename: *const fn (?*anyopaque, []const u8, []const u8) bool,
++    /// Capture bounded plain text from the pane; caller frees `text` with `alloc`.
++    capture: ?*const fn (?*anyopaque, Allocator, []const u8, usize, usize) ?CaptureResult = null,
++};
++
++/// Per-pane identity handed to the surface that adopted it.
++pub const Binding = struct {
++    pane_id: [:0]u8,
++    token: u64,
++    /// Set for launched fork tabs until the child proves attachment.
++    launch_id: ?[:0]u8 = null,
++    nonce: ?[:0]u8 = null,
++
++    pub fn deinit(self: *Binding, alloc: Allocator) void {
++        alloc.free(self.pane_id);
++        if (self.launch_id) |id| alloc.free(id);
++        if (self.nonce) |nonce| alloc.free(nonce);
++        self.* = undefined;
++    }
++};
++
++const PendingPane = struct {
++    pane_id: [:0]u8,
++    launch_id: [:0]u8,
++    nonce: [:0]u8,
++};
++
++const PaneEntry = struct {
++    pane_id: [:0]u8,
++    token: u64,
++    launch_id: ?[:0]u8 = null,
++    /// True until the pane's PTY foreground group is recorded for the launch.
++    launch_pending: bool = false,
++};
++
++const Event = struct {
++    cursor: u64,
++    name: []u8,
++    pane: []u8,
++};
++
++/// Bounded in-memory event log served by `query_events`.
++const EventLog = struct {
++    const max_events = 64;
++
++    events: std.ArrayListUnmanaged(Event) = .empty,
++    next_cursor: u64 = 1,
++    /// Cursor of the oldest retained event; older cursors require a resync.
++    oldest_cursor: u64 = 1,
++
++    fn deinit(self: *EventLog, alloc: Allocator) void {
++        for (self.events.items) |event| {
++            alloc.free(event.name);
++            alloc.free(event.pane);
++        }
++        self.events.deinit(alloc);
++    }
++
++    fn push(self: *EventLog, alloc: Allocator, name: []const u8, pane: []const u8) void {
++        const owned_name = alloc.dupe(u8, name) catch return;
++        const owned_pane = alloc.dupe(u8, pane) catch {
++            alloc.free(owned_name);
++            return;
++        };
++        if (self.events.items.len >= max_events) {
++            const dropped = self.events.orderedRemove(0);
++            alloc.free(dropped.name);
++            alloc.free(dropped.pane);
++        }
++        self.events.append(alloc, .{
++            .cursor = self.next_cursor,
++            .name = owned_name,
++            .pane = owned_pane,
++        }) catch {
++            alloc.free(owned_name);
++            alloc.free(owned_pane);
++            return;
++        };
++        self.next_cursor += 1;
++        if (self.events.items.len > 0) self.oldest_cursor = self.events.items[0].cursor;
++    }
++};
++
++pub const Host = struct {
++    alloc: Allocator,
++    io: std.Io,
++    hooks: Hooks,
++
++    instance_id: [:0]u8,
++    session_id: [:0]u8,
++    generation: u64,
++    socket_path: [:0]u8,
++    socket_dir: [:0]u8,
++
++    grants: ?*anyopaque = null,
++    registry: ?*anyopaque = null,
++    bridge: ?*anyopaque = null,
++    dispatch: ?*anyopaque = null,
++    server: ?*anyopaque = null,
++
++    pane_seq: u64 = 1,
++    events: EventLog = .{},
++
++    /// Pane id -> entry. The server thread reads it (launch status), so every
++    /// access is under `mutex`.
++    panes: std.StringHashMapUnmanaged(PaneEntry) = .empty,
++    /// GTK surface pointer -> pane id (borrowed from `panes`).
++    surfaces: std.AutoHashMapUnmanaged(?*anyopaque, [:0]const u8) = .empty,
++    /// Launches minted for panes the GTK layer has not created yet. Only
++    /// touched from the main context (create_pane and child environment setup),
++    /// because GTK serializes pane creation there.
++    pending_panes: std.ArrayListUnmanaged(PendingPane) = .empty,
++    mutex: std.Io.Mutex = .init,
++
++    pub const env_socket = "ARXANT_TERMINAL_SOCKET";
++    pub const env_instance = "ARXANT_TERMINAL_INSTANCE";
++    pub const env_generation = "ARXANT_TERMINAL_GENERATION";
++    pub const env_session = "ARXANT_TERMINAL_SESSION";
++    pub const env_pane = "ARXANT_TERMINAL_PANE";
++    pub const env_token = "ARXANT_TERMINAL_TOKEN";
++    pub const env_launch_id = "ARXANT_TERMINAL_LAUNCH_ID";
++    pub const env_launch_nonce = "ARXANT_TERMINAL_LAUNCH_NONCE";
++
++    /// Every variable this host owns. Children strip all of them before the
++    /// host-set values are applied, so an inherited identity never survives.
++    pub const env_names = [_][]const u8{
++        env_socket,
++        env_instance,
++        env_generation,
++        env_session,
++        env_pane,
++        env_token,
++        env_launch_id,
++        env_launch_nonce,
++    };
++
++    /// Under the 30 s registry maximum so a host that stops polling still fails
++    /// closed.
++    const launch_ttl_ms: u32 = 15000;
++    /// Bound for one GTK-facing callback before the caller is cancelled.
++    const bridge_timeout_ms: c_uint = 5000;
++
++    pub fn init(alloc: Allocator, hooks: Hooks) !*Host {
++        const self = try alloc.create(Host);
++        errdefer alloc.destroy(self);
++
++        const io = global.io();
++        const instance_id = try randomId(alloc, io, "inst");
++        errdefer alloc.free(instance_id);
++        const session_id = try randomId(alloc, io, "sess");
++        errdefer alloc.free(session_id);
++        // The socket name carries the instance id so a stale socket from a
++        // crashed host that reused our PID cannot shadow this one.
++        const paths = try privateSocketPath(alloc, global.environ(), instance_id);
++        errdefer alloc.free(paths.path);
++        errdefer alloc.free(paths.dir);
++
++        self.* = .{
++            .alloc = alloc,
++            .io = io,
++            .hooks = hooks,
++            .instance_id = instance_id,
++            .session_id = session_id,
++            .generation = randomGeneration(io),
++            .socket_path = paths.path,
++            .socket_dir = paths.dir,
++        };
++        errdefer self.events.deinit(alloc);
++        errdefer self.pending_panes.deinit(alloc);
++        errdefer self.panes.deinit(alloc);
++        errdefer self.surfaces.deinit(alloc);
++
++        self.grants = host_c.terminal_host_grants_new(
++            self.instance_id.ptr,
++            geteuid(),
++            self.generation,
++        ) orelse return error.OutOfMemory;
++        errdefer host_c.terminal_host_grants_free(self.grants);
++
++        self.registry = host_c.terminal_host_launch_registry_new() orelse
++            return error.OutOfMemory;
++        errdefer host_c.terminal_host_launch_registry_free(self.registry);
++
++        const host_ops: DispatchOps = .{
++            .cancel_active = onCancelActive,
++            .hello = onHello,
++            .attach_launch = onAttachLaunch,
++            .launch_status = onLaunchStatus,
++            .create_tab = true,
++            .create_split = true,
++            .create_window = true,
++            .create_pane = onCreatePane,
++            .control_pane = onControlPane,
++            .send_input = onSendInput,
++            .capture = onCapture,
++            .set_status = onSetStatus,
++            .query_events = onQueryEvents,
++        };
++
++        const context: ?*anyopaque = @ptrCast(glib.MainContext.default());
++        self.bridge = host_c.terminal_host_gtk_bridge_new(
++            context,
++            self.session_id.ptr,
++            &host_ops,
++            self,
++            bridge_timeout_ms,
++        ) orelse return error.OutOfMemory;
++        errdefer host_c.terminal_host_gtk_bridge_free(self.bridge);
++
++        const dispatch_ops = host_c.terminal_host_gtk_bridge_dispatch_ops(self.bridge.?) orelse
++            return error.Unsupported;
++
++        // The bridge is the dispatch user data: its callbacks marshal to the
++        // main context and expect the bridge handle.
++        self.dispatch = host_c.terminal_host_dispatch_new(
++            self.instance_id.ptr,
++            self.generation,
++            self.grants.?,
++            dispatch_ops,
++            self.bridge,
++        ) orelse return error.OutOfMemory;
++        errdefer host_c.terminal_host_dispatch_free(self.dispatch);
++
++        self.server = host_c.terminal_host_server_start(
++            self.socket_path.ptr,
++            self.session_id.ptr,
++            self.dispatch.?,
++        ) orelse return error.SocketUnavailable;
++
++        log.info("arxant terminal host listening socket={s} instance={s} generation={}", .{
++            self.socket_path,
++            self.instance_id,
++            self.generation,
++        });
++        return self;
++    }
++
++    pub fn deinit(self: *Host) void {
++        const alloc = self.alloc;
++
++        // The server is the only producer of dispatch calls, so it stops first.
++        host_c.terminal_host_server_stop(self.server);
++        self.server = null;
++        host_c.terminal_host_gtk_bridge_cancel(self.bridge);
++        host_c.terminal_host_launch_registry_cancel(self.registry);
++        host_c.terminal_host_dispatch_free(self.dispatch);
++        self.dispatch = null;
++        host_c.terminal_host_gtk_bridge_free(self.bridge);
++        self.bridge = null;
++        host_c.terminal_host_launch_registry_free(self.registry);
++        self.registry = null;
++        host_c.terminal_host_grants_free(self.grants);
++        self.grants = null;
++
++        for (self.pending_panes.items) |pending| {
++            alloc.free(pending.pane_id);
++            alloc.free(pending.launch_id);
++            alloc.free(pending.nonce);
++        }
++        self.pending_panes.deinit(alloc);
++        var it = self.panes.iterator();
++        while (it.next()) |entry| {
++            alloc.free(entry.value_ptr.pane_id);
++            if (entry.value_ptr.launch_id) |id| alloc.free(id);
++        }
++        self.panes.deinit(alloc);
++        self.surfaces.deinit(alloc);
++        self.events.deinit(alloc);
++
++        _ = rmdir(self.socket_dir.ptr);
++        alloc.free(self.instance_id);
++        alloc.free(self.session_id);
++        alloc.free(self.socket_path);
++        alloc.free(self.socket_dir);
++        alloc.destroy(self);
++    }
++
++    fn lock(self: *Host) void {
++        self.mutex.lockUncancelable(self.io);
++    }
++
++    fn unlock(self: *Host) void {
++        self.mutex.unlock(self.io);
++    }
++
++    //---------------------------------------------------------------
++    // Pane identity
++
++    fn nextPaneId(self: *Host) ![:0]u8 {
++        const id = try self.alloc.printSentinel("pane-{d}", .{self.pane_seq}, 0);
++        self.pane_seq += 1;
++        return id;
++    }
++
++    /// Register a launch for a pane the GTK layer is about to create. The new
++    /// surface adopts the launch when it builds its child environment.
++    pub fn reserveLaunchPane(self: *Host, launch_id: []const u8, nonce: []const u8) ![]const u8 {
++        const pane_id = try self.nextPaneId();
++        errdefer self.alloc.free(pane_id);
++        const owned_launch = try self.alloc.dupeSentinel(u8, launch_id, 0);
++        errdefer self.alloc.free(owned_launch);
++        const owned_nonce = try self.alloc.dupeSentinel(u8, nonce, 0);
++        errdefer self.alloc.free(owned_nonce);
++
++        try self.pending_panes.append(self.alloc, .{
++            .pane_id = pane_id,
++            .launch_id = owned_launch,
++            .nonce = owned_nonce,
++        });
++        return pane_id;
++    }
++
++    /// Bind a GTK surface to a pane identity, taking over a reserved launch if
++    /// one is queued. Called on the main context before the PTY is spawned.
++    pub fn adoptPane(self: *Host, surface: ?*anyopaque) !Binding {
++        self.lock();
++        if (self.surfaces.get(surface)) |pane_id| {
++            const binding = self.bindingForLocked(pane_id) orelse {
++                self.unlock();
++                return error.OutOfMemory;
++            };
++            self.unlock();
++            return binding;
++        }
++        self.unlock();
++
++        var launch_id: ?[:0]u8 = null;
++        var nonce: ?[:0]u8 = null;
++        var pane_id: [:0]u8 = undefined;
++        if (self.pending_panes.items.len > 0) {
++            const pending = self.pending_panes.orderedRemove(0);
++            pane_id = pending.pane_id;
++            launch_id = pending.launch_id;
++            nonce = pending.nonce;
++        } else {
++            pane_id = try self.nextPaneId();
++        }
++        errdefer self.alloc.free(pane_id);
++        errdefer if (launch_id) |id| self.alloc.free(id);
++        errdefer if (nonce) |value| self.alloc.free(value);
++
++        const token = host_c.terminal_host_grant(
++            self.grants.?,
++            self.session_id.ptr,
++            pane_id.ptr,
++        );
++        if (token == 0) {
++            log.warn("terminal_host_grant refused pane={s}", .{pane_id});
++            return error.GrantRefused;
++        }
++
++        const binding_pane_id = try self.alloc.dupeSentinel(u8, pane_id, 0);
++        errdefer self.alloc.free(binding_pane_id);
++        const binding_launch_id: ?[:0]u8 = if (launch_id) |id|
++            try self.alloc.dupeSentinel(u8, id, 0)
++        else
++            null;
++        errdefer if (binding_launch_id) |id| self.alloc.free(id);
++
++        self.lock();
++        self.panes.put(self.alloc, pane_id, .{
++            .pane_id = pane_id,
++            .token = token,
++            .launch_id = launch_id,
++            .launch_pending = launch_id != null,
++        }) catch |err| {
++            self.unlock();
++            return err;
++        };
++        self.surfaces.put(self.alloc, surface, pane_id) catch |err| {
++            _ = self.panes.remove(pane_id);
++            self.unlock();
++            return err;
++        };
++        self.unlock();
++
++        if (launch_id != null) self.events.push(self.alloc, "launch_requested", pane_id);
++
++        return .{
++            .pane_id = binding_pane_id,
++            .token = token,
++            .launch_id = binding_launch_id,
++            .nonce = nonce,
++        };
++    }
++
++    fn bindingForLocked(self: *Host, pane_id: [:0]const u8) ?Binding {
++        const entry = self.panes.get(pane_id) orelse return null;
++        const owned_pane = self.alloc.dupeSentinel(u8, entry.pane_id, 0) catch return null;
++        errdefer self.alloc.free(owned_pane);
++        return .{
++            .pane_id = owned_pane,
++            .token = entry.token,
++            .launch_id = if (entry.launch_id) |id|
++                self.alloc.dupeSentinel(u8, id, 0) catch return null
++            else
++                null,
++        };
++    }
++
++    /// Drop a pane on surface teardown and revoke its grant, so a stale token
++    /// cannot address a reused pane id.
++    pub fn releasePane(self: *Host, surface: ?*anyopaque) void {
++        self.lock();
++        const surface_entry = self.surfaces.fetchRemove(surface) orelse {
++            self.unlock();
++            return;
++        };
++        const pane_id = surface_entry.value;
++        const entry = self.panes.fetchRemove(pane_id);
++        self.unlock();
++
++        if (entry) |removed| {
++            _ = host_c.terminal_host_grant_revoke(
++                self.grants.?,
++                self.session_id.ptr,
++                removed.value.pane_id.ptr,
++                removed.value.token,
++            );
++            if (removed.value.launch_id) |id| self.alloc.free(id);
++            self.alloc.free(removed.value.pane_id);
++        }
++    }
++
++    /// Drop a reserved pane whose GTK creation was refused.
++    pub fn dropReservedPane(self: *Host, pane_id: []const u8) void {
++        for (self.pending_panes.items, 0..) |pending, index| {
++            if (!std.mem.eql(u8, pending.pane_id, pane_id)) continue;
++            const removed = self.pending_panes.orderedRemove(index);
++            self.alloc.free(removed.pane_id);
++            self.alloc.free(removed.launch_id);
++            self.alloc.free(removed.nonce);
++            return;
++        }
++    }
++
++    /// Pane id bound to a surface, borrowed.
++    pub fn paneForSurface(self: *Host, surface: ?*anyopaque) ?[:0]const u8 {
++        self.lock();
++        defer self.unlock();
++        return self.surfaces.get(surface);
++    }
++
++    //---------------------------------------------------------------
++    // Child environment
++
++    /// Export the identity a child PTY needs. `binding` is the surface's own
++    /// pane identity, so a pane can only ever address itself.
++    pub fn putEnv(self: *Host, env: *std.process.Environ.Map, binding: *const Binding) !void {
++        var scratch: [24]u8 = undefined;
++        const generation = try std.fmt.bufPrint(&scratch, "{d}", .{self.generation});
++        var token_scratch: [24]u8 = undefined;
++        const token = try std.fmt.bufPrint(&token_scratch, "{d}", .{binding.token});
++
++        try env.put(env_socket, self.socket_path);
++        try env.put(env_instance, self.instance_id);
++        try env.put(env_generation, generation);
++        try env.put(env_session, self.session_id);
++        try env.put(env_pane, binding.pane_id);
++        try env.put(env_token, token);
++
++        if (binding.launch_id) |launch_id| {
++            try env.put(env_launch_id, launch_id);
++        } else {
++            _ = env.orderedRemove(env_launch_id);
++        }
++        if (binding.nonce) |nonce| {
++            try env.put(env_launch_nonce, nonce);
++        } else {
++            _ = env.orderedRemove(env_launch_nonce);
++        }
++    }
++
++    //---------------------------------------------------------------
++    // Launch handshake
++
++    /// Record the pane's PTY foreground process group for its pending launch.
++    /// Safe to call repeatedly; it is a no-op once recorded.
++    pub fn registerForegroundGroup(self: *Host, surface: ?*anyopaque, pgid: u32) void {
++        if (pgid == 0) return;
++        const registry = self.registry orelse return;
++
++        self.lock();
++        const pane_id = self.surfaces.get(surface) orelse {
++            self.unlock();
++            return;
++        };
++        const entry = self.panes.getPtr(pane_id) orelse {
++            self.unlock();
++            return;
++        };
++        if (!entry.launch_pending) {
++            self.unlock();
++            return;
++        }
++        const launch_id = entry.launch_id orelse {
++            self.unlock();
++            return;
++        };
++        const owned = self.alloc.dupeSentinel(u8, launch_id, 0) catch {
++            self.unlock();
++            return;
++        };
++        self.unlock();
++        defer self.alloc.free(owned);
++
++        const rc = host_c.terminal_host_launch_set_foreground_group(
++            registry,
++            owned.ptr,
++            @intCast(pgid),
++        );
++
++        self.lock();
++        if (self.panes.getPtr(pane_id)) |live| live.launch_pending = false;
++        self.unlock();
++
++        if (rc != 0) {
++            log.debug("launch {s} no longer accepts a foreground group", .{owned});
++        } else {
++            log.debug("launch {s} recorded foreground pgid={d}", .{ owned, pgid });
++        }
++    }
++
++    /// True while the surface's launch still needs its foreground process
++    /// group, so the GTK layer knows whether a PTY poll is worthwhile.
++    pub fn launchNeedsForegroundGroup(self: *Host, surface: ?*anyopaque) bool {
++        self.lock();
++        defer self.unlock();
++        const pane_id = self.surfaces.get(surface) orelse return false;
++        const entry = self.panes.get(pane_id) orelse return false;
++        return entry.launch_pending;
++    }
++
++    /// Fail a pending launch closed when the pane's child exits before the child
++    /// attached, instead of waiting for the launch TTL.
++    pub fn childExited(self: *Host, surface: ?*anyopaque) void {
++        const registry = self.registry orelse return;
++
++        self.lock();
++        const pane_id = self.surfaces.get(surface) orelse {
++            self.unlock();
++            return;
++        };
++        const entry = self.panes.getPtr(pane_id) orelse {
++            self.unlock();
++            return;
++        };
++        const pending = entry.launch_pending;
++        const launch_id = entry.launch_id;
++        if (launch_id != null) entry.launch_pending = false;
++        const owned = if (launch_id) |id| self.alloc.dupeSentinel(u8, id, 0) catch null else null;
++        const owned_pane = self.alloc.dupeSentinel(u8, pane_id, 0) catch null;
++        self.unlock();
++
++        self.events.push(self.alloc, "child_exited", pane_id);
++
++        const id = owned orelse {
++            if (owned_pane) |value| self.alloc.free(value);
++            return;
++        };
++        defer self.alloc.free(id);
++        defer if (owned_pane) |value| self.alloc.free(value);
++
++        if (host_c.terminal_host_launch_child_exited(registry, id.ptr) == 0) {
++            if (pending) log.info("launch {s} failed closed on early child exit", .{id});
++        } else {
++            log.debug("launch {s} was not pending at child exit", .{id});
++        }
++    }
++
++    //---------------------------------------------------------------
++    // Dispatch callbacks
++
++    fn userData(data: ?*anyopaque) *Host {
++        return @ptrCast(@alignCast(data.?));
++    }
++
++    /// The dispatcher frees `code`/`msg` with `free()`, so the literals must be
++    /// copied into C memory.
++    fn fail(
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++        code: []const u8,
++        msg: []const u8,
++    ) c_int {
++        copyToC(out_code, code);
++        copyToC(out_msg, msg);
++        return -1;
++    }
++
++    fn copyToC(out: *?[*:0]u8, value: []const u8) void {
++        const raw = malloc(value.len + 1) orelse return;
++        const bytes: [*]u8 = @ptrCast(raw);
++        @memcpy(bytes[0..value.len], value);
++        bytes[value.len] = 0;
++        out.* = @ptrCast(bytes);
++    }
++
++    fn onCancelActive(data: ?*anyopaque) callconv(.c) void {
++        // The bridge owns cancellation of its own in-flight calls; the host has
++        // no additional blocking operation to interrupt.
++        _ = data;
++    }
++
++    fn onHello(
++        data: ?*anyopaque,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        _ = out_code;
++        _ = out_msg;
++        const self = userData(data);
++
++        var operations = json.Builder.array();
++        for ([_][]const u8{
++            "hello",
++            "attach_launch",
++            "launch_status",
++            "create_tab",
++            "create_split",
++            "create_window",
++            "focus",
++            "rename",
++            "close",
++            "send_input",
++            "capture",
++            "set_status",
++            "query_events",
++        }) |name| {
++            operations = operations.append(json.string(name));
++            if (!operations.ok()) return -1;
++        }
++
++        const result = json.Builder.object()
++            .set("instance", json.string(self.instance_id))
++            .set("generation", json.json_integer(@intCast(self.generation)))
++            .set("protocol_version", json.json_integer(1))
++            .set("host", json.string("gtk"))
++            .set("operations", operations.release());
++        out_result.* = result.release() orelse return -1;
++        return 0;
++    }
++
++    fn onAttachLaunch(
++        data: ?*anyopaque,
++        launch_id: [*:0]const u8,
++        child_session: [*:0]const u8,
++        nonce: [*:0]const u8,
++        peer_pid: i32,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        const self = userData(data);
++        const registry = self.registry orelse return fail(
++            out_code,
++            out_msg,
++            "unsupported_operation",
++            "no launch registry",
++        );
++
++        // Runs on the server thread: only the launch registry may be touched.
++        if (host_c.terminal_host_launch_attach(
++            registry,
++            launch_id,
++            child_session,
++            nonce,
++            peer_pid,
++        ) != 0) {
++            return fail(
++                out_code,
++                out_msg,
++                "attach_rejected",
++                "launch, child session, nonce or foreground group did not match",
++            );
++        }
++
++        const result = json.Builder.object()
++            .set("launch_id", json.string(std.mem.span(launch_id)))
++            .set("child_session", json.string(std.mem.span(child_session)))
++            .set("attachment_status", json.string("attached"))
++            .set("attached_session", json.string(std.mem.span(child_session)));
++        out_result.* = result.release() orelse return -1;
++        return 0;
++    }
++
++    fn onLaunchStatus(
++        data: ?*anyopaque,
++        launch_id: [*:0]const u8,
++        wait_ms: u32,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        const self = userData(data);
++        const registry = self.registry orelse return fail(
++            out_code,
++            out_msg,
++            "unsupported_operation",
++            "no launch registry",
++        );
++
++        var status: LaunchStatus = std.mem.zeroes(LaunchStatus);
++        if (host_c.terminal_host_launch_wait_status(registry, launch_id, wait_ms, &status) != 0) {
++            return fail(out_code, out_msg, "launch_unknown", "unknown launch id");
++        }
++
++        const state: LaunchState = @enumFromInt(status.state);
++        const attachment: []const u8 = switch (state) {
++            .pending => "pending",
++            .attached => "attached",
++            .expired => "expired",
++            .cancelled => "cancelled",
++        };
++        const child_session = std.mem.sliceTo(&status.child_session, 0);
++        const attached_session = std.mem.sliceTo(&status.attached_session, 0);
++
++        var result = json.Builder.object()
++            .set("launch_id", json.string(std.mem.span(launch_id)))
++            .set("child_session", json.string(child_session))
++            .set("attachment_status", json.string(attachment));
++        // `attached_session` is only reported after verified attachment.
++        if (state == .attached and attached_session.len > 0) {
++            result = result.set("attached_session", json.string(attached_session));
++        }
++        out_result.* = result.release() orelse return -1;
++        return 0;
++    }
++
++    fn onCreatePane(
++        data: ?*anyopaque,
++        session: [*:0]const u8,
++        pane: [*:0]const u8,
++        op: [*:0]const u8,
++        args: *const json.Json,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        _ = session;
++        _ = pane;
++        const self = userData(data);
++
++        const method = std.mem.span(op);
++        const kind: PaneKind = if (std.mem.eql(u8, method, "create_tab"))
++            .tab
++        else if (std.mem.eql(u8, method, "create_split"))
++            .split
++        else if (std.mem.eql(u8, method, "create_window"))
++            .window
++        else
++            return fail(out_code, out_msg, "unsupported_operation", "unknown pane creation");
++
++        const launch_node = json.json_object_get(args, "launch_id");
++        const child_node = json.json_object_get(args, "child_session");
++        if (json.json_is_string(launch_node) == 0 or json.json_is_string(child_node) == 0)
++            return fail(
++                out_code,
++                out_msg,
++                "invalid_launch_params",
++                "create_pane requires launch_id and child_session",
++            );
++
++        const launch_value = json.json_string_value(launch_node.?) orelse return fail(
++            out_code,
++            out_msg,
++            "invalid_launch_params",
++            "launch_id must be a string",
++        );
++        const child_value = json.json_string_value(child_node.?) orelse return fail(
++            out_code,
++            out_msg,
++            "invalid_launch_params",
++            "child_session must be a string",
++        );
++        const launch_id = std.mem.span(launch_value);
++        const child_session = std.mem.span(child_value);
++        if (launch_id.len == 0 or launch_id.len >= 128 or
++            child_session.len == 0 or child_session.len >= 128)
++            return fail(out_code, out_msg, "invalid_launch_params", "launch identity is invalid");
++
++        const registry = self.registry orelse return fail(
++            out_code,
++            out_msg,
++            "unsupported_operation",
++            "no launch registry",
++        );
++
++        // Reserve the nonce before the pane exists, so an early child exit
++        // always finds a pending launch to fail closed.
++        var nonce_buf: [66]u8 = std.mem.zeroes([66]u8);
++        const launch_z = self.alloc.dupeSentinel(u8, launch_id, 0) catch return -1;
++        defer self.alloc.free(launch_z);
++        const child_z = self.alloc.dupeSentinel(u8, child_session, 0) catch return -1;
++        defer self.alloc.free(child_z);
++
++        if (host_c.terminal_host_launch_create(
++            registry,
++            launch_z.ptr,
++            child_z.ptr,
++            launch_ttl_ms,
++            &nonce_buf,
++        ) != 0) {
++            return fail(out_code, out_msg, "launch_conflict", "launch id already exists");
++        }
++        const nonce = std.mem.sliceTo(&nonce_buf, 0);
++
++        const pane_id = self.reserveLaunchPane(launch_id, nonce) catch {
++            _ = host_c.terminal_host_launch_cancel(registry, launch_z.ptr);
++            return -1;
++        };
++
++        if (!self.hooks.create(self.hooks.user_data, kind, pane_id)) {
++            self.dropReservedPane(pane_id);
++            _ = host_c.terminal_host_launch_cancel(registry, launch_z.ptr);
++            return fail(out_code, out_msg, "surface_create_failed", "GTK refused the new pane");
++        }
++
++        const result = json.Builder.object()
++            .set("launch_id", json.string(launch_id))
++            .set("child_session", json.string(child_session))
++            .set("pane", json.string(pane_id))
++            .set("surface_status", json.string("created"))
++            .set("attachment_status", json.string("pending"))
++            .set("nonce", json.string(nonce));
++        out_result.* = result.release() orelse return -1;
++        return 0;
++    }
++
++    fn onControlPane(
++        data: ?*anyopaque,
++        session: [*:0]const u8,
++        pane: [*:0]const u8,
++        op: [*:0]const u8,
++        args: *const json.Json,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        _ = session;
++        const self = userData(data);
++        const hooks = self.hooks;
++        const pane_id = std.mem.span(pane);
++        const method = std.mem.span(op);
++
++        if (std.mem.eql(u8, method, "focus")) {
++            hooks.focus(hooks.user_data, pane_id);
++        } else if (std.mem.eql(u8, method, "close")) {
++            if (!hooks.close(hooks.user_data, pane_id))
++                return fail(out_code, out_msg, "close_rejected", "pane refused to close");
++        } else if (std.mem.eql(u8, method, "rename")) {
++            const title_node = json.json_object_get(args, "title");
++            const title = if (json.json_is_string(title_node) != 0)
++                if (json.json_string_value(title_node.?)) |value| std.mem.span(value) else ""
++            else
++                "";
++            if (!hooks.rename(hooks.user_data, pane_id, title))
++                return fail(out_code, out_msg, "rename_rejected", "pane has no title");
++        } else {
++            // `resize_split` stays unadvertised: a split is addressed by tree
++            // position, not by pane id, so pane-scoped resizing would be a
++            // wrong answer rather than an unsupported one.
++            return fail(
++                out_code,
++                out_msg,
++                "unsupported_operation",
++                "unrecognized pane control",
++            );
++        }
++
++        const result = json.Builder.object().set("pane", json.string(pane_id));
++        out_result.* = result.release() orelse return -1;
++        return 0;
++    }
++
++    fn onSendInput(
++        data: ?*anyopaque,
++        session: [*:0]const u8,
++        pane: [*:0]const u8,
++        args: *const json.Json,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        _ = session;
++        const self = userData(data);
++        const hooks = self.hooks;
++
++        const text_node = json.json_object_get(args, "text");
++        if (json.json_is_string(text_node) == 0)
++            return fail(out_code, out_msg, "invalid_params", "send_input requires text");
++        const text_value = json.json_string_value(text_node.?) orelse return fail(
++            out_code,
++            out_msg,
++            "invalid_params",
++            "text must be a string",
++        );
++        const text = std.mem.span(text_value);
++        const pane_id = std.mem.span(pane);
++
++        if (!hooks.send_input(hooks.user_data, pane_id, text))
++            return fail(out_code, out_msg, "input_rejected", "pane is not accepting input");
++
++        const result = json.Builder.object()
++            .set("pane", json.string(pane_id))
++            .set("bytes", json.json_integer(@intCast(text.len)));
++        out_result.* = result.release() orelse return -1;
++        return 0;
++    }
++
++    const default_capture_scrollback: usize = 4096;
++    const max_capture_scrollback: i64 = 60000;
++    const default_capture_bytes: usize = 56000;
++    const max_capture_bytes: i64 = 56000;
++
++    fn parseCaptureLimit(
++        args: *const json.Json,
++        key: [*:0]const u8,
++        default_value: usize,
++        min_value: i64,
++        max_value: i64,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) ?usize {
++        const node = json.json_object_get(args, key) orelse return default_value;
++        if (json.json_is_null(node)) return default_value;
++        if (!json.json_is_integer(node)) {
++            _ = fail(out_code, out_msg, "invalid_params", "capture limit must be an integer");
++            return null;
++        }
++        const value = json.json_integer_value(node);
++        return @intCast(std.math.clamp(value, min_value, max_value));
++    }
++
++    fn onCapture(
++        data: ?*anyopaque,
++        session: [*:0]const u8,
++        pane: [*:0]const u8,
++        args: *const json.Json,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        _ = session;
++        const self = userData(data);
++        const hooks = self.hooks;
++
++        const capture_fn = hooks.capture orelse return fail(
++            out_code,
++            out_msg,
++            "unsupported_operation",
++            "capture is unavailable",
++        );
++
++        const scrollback = parseCaptureLimit(
++            args,
++            "scrollback",
++            default_capture_scrollback,
++            1,
++            max_capture_scrollback,
++            out_code,
++            out_msg,
++        ) orelse return -1;
++        const max_bytes = parseCaptureLimit(
++            args,
++            "max_bytes",
++            default_capture_bytes,
++            1,
++            max_capture_bytes,
++            out_code,
++            out_msg,
++        ) orelse return -1;
++
++        const pane_id = std.mem.span(pane);
++        const captured = capture_fn(
++            hooks.user_data,
++            self.alloc,
++            pane_id,
++            scrollback,
++            max_bytes,
++        ) orelse return fail(
++            out_code,
++            out_msg,
++            "capture_failed",
++            "unable to capture pane",
++        );
++        defer self.alloc.free(captured.text);
++
++        const result = json.Builder.object()
++            .set("pane", json.string(pane_id))
++            .set("text", json.string(captured.text))
++            .set("bytes", json.json_integer(@intCast(captured.text.len)))
++            .set("truncated", if (captured.truncated) json.json_true() else json.json_false());
++        out_result.* = result.release() orelse return fail(
++            out_code,
++            out_msg,
++            "capture_failed",
++            "unable to encode captured text",
++        );
++        return 0;
++    }
++
++    fn onSetStatus(
++        data: ?*anyopaque,
++        session: [*:0]const u8,
++        pane: [*:0]const u8,
++        args: *const json.Json,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        _ = data;
++        _ = session;
++        _ = out_code;
++        _ = out_msg;
++
++        const status_node = json.json_object_get(args, "status");
++        const status = if (json.json_is_string(status_node) != 0)
++            if (json.json_string_value(status_node.?)) |value| std.mem.span(value) else ""
++        else
++            "";
++        const result = json.Builder.object()
++            .set("pane", json.string(std.mem.span(pane)))
++            .set("status", json.string(status));
++        out_result.* = result.release() orelse return -1;
++        return 0;
++    }
++
++    fn onQueryEvents(
++        data: ?*anyopaque,
++        session: [*:0]const u8,
++        pane: [*:0]const u8,
++        cursor: u64,
++        limit: usize,
++        out_result: *?*json.Json,
++        out_code: *?[*:0]u8,
++        out_msg: *?[*:0]u8,
++    ) callconv(.c) c_int {
++        _ = session;
++        _ = out_code;
++        _ = out_msg;
++        const self = userData(data);
++        const pane_filter = std.mem.span(pane);
++
++        var events = json.Builder.array();
++        var emitted: usize = 0;
++        var next_cursor = cursor;
++        var has_more = false;
++
++        for (self.events.events.items) |event| {
++            if (event.cursor <= cursor) continue;
++            if (pane_filter.len > 0 and !std.mem.eql(u8, event.pane, pane_filter)) {
++                next_cursor = event.cursor;
++                continue;
++            }
++            if (emitted == limit) {
++                has_more = true;
++                break;
++            }
++            const encoded = json.Builder.object()
++                .set("cursor", json.json_integer(@intCast(event.cursor)))
++                .set("name", json.string(event.name))
++                .set("pane", json.string(event.pane));
++            events = events.append(encoded.release());
++            if (!events.ok()) return -1;
++            next_cursor = event.cursor;
++            emitted += 1;
++        }
++
++        // A cursor behind the retained window must be told to resync: the page
++        // stays empty and final, and carries the cursor to adopt.
++        const resync = cursor != 0 and cursor +% 1 < self.events.oldest_cursor;
++        const result = if (resync) blk: {
++            events.discard();
++            break :blk json.Builder.object()
++                .set("events", json.Builder.array().release())
++                .set("next_cursor", json.json_integer(@intCast(self.events.oldest_cursor)))
++                .set("has_more", json.json_false())
++                .set("resync_required", json.json_true());
++        } else json.Builder.object()
++            .set("events", events.release())
++            .set("next_cursor", json.json_integer(@intCast(next_cursor)))
++            .set("has_more", if (has_more) json.json_true() else json.json_false());
++
++        out_result.* = result.release() orelse return -1;
++        return 0;
++    }
++};
++
++//---------------------------------------------------------------
++// Helpers
++
++/// Mint a random lowercase identifier for the host instance or attached
++/// session. Never derived from the environment or a request.
++fn randomId(alloc: Allocator, io: std.Io, prefix: []const u8) ![:0]u8 {
++    var bytes: [8]u8 = undefined;
++    const rng_impl: std.Random.IoSource = .{ .io = io };
++    rng_impl.interface().bytes(&bytes);
++    return alloc.printSentinel("{s}-{x}{x}", .{ prefix, bytes[0..4].*, bytes[4..8].* }, 0);
++}
++
++/// A nonzero generation for the grant table and dispatch. Dispatch requires
++/// 1..LLONG_MAX.
++fn randomGeneration(io: std.Io) u64 {
++    var bytes: [8]u8 = undefined;
++    const rng_impl: std.Random.IoSource = .{ .io = io };
++    rng_impl.interface().bytes(&bytes);
++    var value: u64 = @bitCast(bytes);
++    value &= 0x7fff_ffff_ffff_ffff;
++    return if (value == 0) 1 else value;
++}
++
++const SocketPath = struct { path: [:0]u8, dir: [:0]u8 };
++
++/// Private socket path under the user runtime directory. The directory is
++/// created 0700 and re-verified with chmod; `terminal_host_listen` refuses a
++/// socket outside a private directory, so a shared runtime dir must fail here
++/// rather than silently exposing pane grants.
++fn privateSocketPath(
++    alloc: Allocator,
++    environ: std.process.Environ,
++    instance_id: []const u8,
++) !SocketPath {
++    const runtime = environ.getPosix("XDG_RUNTIME_DIR") orelse return error.NoRuntimeDir;
++    if (runtime.len == 0 or runtime[0] != '/') return error.NoRuntimeDir;
++
++    const dir = try alloc.printSentinel("{s}/arxant-terminal", .{runtime}, 0);
++    errdefer alloc.free(dir);
++
++    // EEXIST is expected on reuse; the chmod below proves the directory exists
++    // and that we may restrict it.
++    _ = mkdir(dir.ptr, 0o700);
++    if (chmod(dir.ptr, 0o700) != 0) {
++        log.warn("host socket directory is unavailable: {s}", .{dir});
++        return error.NoRuntimeDir;
++    }
++
++    const path = try alloc.printSentinel("{s}/host-{d}-{s}.sock", .{
++        dir,
++        getpid(),
++        instance_id,
++    }, 0);
++    return .{ .path = path, .dir = dir };
++}
+diff --git a/src/apprt/gtk/class/application.zig b/src/apprt/gtk/class/application.zig
+index 08d5d7c..4aec2d4 100644
+--- a/src/apprt/gtk/class/application.zig
++++ b/src/apprt/gtk/class/application.zig
+@@ -38,6 +38,7 @@ const Common = @import("../class.zig").Common;
+ const WeakRef = @import("../weak_ref.zig").WeakRef;
+ const Config = @import("config.zig").Config;
+ const Surface = @import("surface.zig").Surface;
++const arxant_host = @import("../arxant_host.zig");
+ const SplitTree = @import("split_tree.zig").SplitTree;
+ const Window = @import("window.zig").Window;
+ const Tab = @import("tab.zig").Tab;
+@@ -236,6 +237,16 @@ pub const Application = extern struct {
+         // unref'd on dispose. See ringBell and media.zig.
+         bell_media: ?*gtk.MediaFile = null,
+ 
++        /// GTK-owned ARXANT terminal host: instance/session identity, pane
++        /// grants, launch registry and the control socket. Null when the host
++        /// could not start, in which case no ARXANT_TERMINAL_* identity is
++        /// exported to children at all.
++        arxant_host: ?*arxant_host.Host = null,
++
++        /// Open ARXANT panes, for pane-id addressed host operations. Only
++        /// touched on the main context.
++        arxant_panes: std.ArrayListUnmanaged(*Surface) = .empty,
++
+         pub var offset: c_int = 0;
+     };
+ 
+@@ -455,6 +466,13 @@ pub const Application = extern struct {
+     pub fn deinit(self: *Self) void {
+         const alloc = self.allocator();
+         const priv: *Private = self.private();
++
++        // Tear the terminal host down before the rest of the app state it may
++        // reference through GTK callbacks. Every window is already closed.
++        if (priv.arxant_host) |host| host.deinit();
++        priv.arxant_host = null;
++        priv.arxant_panes.deinit(alloc);
++
+         priv.config.unref();
+         priv.winproto.deinit();
+         priv.open_uri.deinit();
+@@ -829,6 +847,292 @@ pub const Application = extern struct {
+         return true;
+     }
+ 
++    //---------------------------------------------------------------
++    // ARXANT terminal host
++
++    /// Start the GTK-owned terminal host. Failure is not fatal: the app keeps
++    /// running without exporting host identity, which is strictly better than
++    /// advertising a socket that cannot enforce session grants.
++    fn startupArxantHost(self: *Self) void {
++        const priv = self.private();
++        assert(priv.arxant_host == null);
++
++        const hooks: arxant_host.Hooks = .{
++            .user_data = @ptrCast(self),
++            .create = hostCreatePane,
++            .send_input = hostSendInput,
++            .focus = hostFocusPane,
++            .close = hostClosePane,
++            .rename = hostRenamePane,
++            .capture = hostCapturePane,
++        };
++        priv.arxant_host = arxant_host.Host.init(self.allocator(), hooks) catch |err| {
++            log.warn("ARXANT terminal host unavailable: {}", .{err});
++            return;
++        };
++    }
++
++    /// The ARXANT terminal host, or null when it failed to start.
++    pub fn arxantHost(self: *Self) ?*arxant_host.Host {
++        return self.private().arxant_host;
++    }
++
++    /// Track a surface that adopted an ARXANT pane identity.
++    pub fn arxantRegisterSurface(self: *Self, surface: *Surface) void {
++        const priv = self.private();
++        for (priv.arxant_panes.items) |existing| {
++            if (existing == surface) return;
++        }
++        priv.arxant_panes.append(self.allocator(), surface) catch |err| {
++            log.warn("unable to track ARXANT pane surface: {}", .{err});
++        };
++    }
++
++    /// Drop a surface that is being finalized.
++    pub fn arxantUnregisterSurface(self: *Self, surface: *Surface) void {
++        const priv = self.private();
++        for (priv.arxant_panes.items, 0..) |existing, index| {
++            if (existing != surface) continue;
++            _ = priv.arxant_panes.orderedRemove(index);
++            return;
++        }
++    }
++
++    fn arxantFindSurface(self: *Self, pane: []const u8) ?*Surface {
++        for (self.private().arxant_panes.items) |surface| {
++            const surface_pane = surface.arxantPane() orelse continue;
++            if (std.mem.eql(u8, surface_pane, pane)) return surface;
++        }
++        return null;
++    }
++
++    /// The focused toplevel window, or null when none is active yet. Uses the
++    /// same toplevel scan as the close-confirmation dialog.
++    fn activeWindow(self: *Self) ?*Window {
++        _ = self;
++        const list = gtk.Window.listToplevels();
++        defer list.free();
++        const focused = @as(?*glib.List, list.findCustom(
++            null,
++            findActiveWindow,
++        )) orelse return null;
++        const widget: *gtk.Widget = @ptrCast(@alignCast(focused.f_data));
++        return gobject.ext.cast(Window, widget);
++    }
++
++    fn hostCreatePane(user_data: ?*anyopaque, kind: arxant_host.PaneKind, pane: []const u8) bool {
++        const self: *Self = @ptrCast(@alignCast(user_data orelse return false));
++        _ = pane;
++        return self.arxantCreatePane(kind);
++    }
++
++    /// Create a tab, split or window for a host `create_*` request. The new
++    /// surface adopts the reserved pane identity when it builds its child
++    /// environment, so no identity is invented here.
++    fn arxantCreatePane(self: *Self, kind: arxant_host.PaneKind) bool {
++        switch (kind) {
++            .tab => {
++                const window = self.activeWindow() orelse {
++                    log.warn("host pane creation without an active window", .{});
++                    return false;
++                };
++                window.newTab(null, Overrides.none);
++                return true;
++            },
++
++            .split => {
++                const window = self.activeWindow() orelse {
++                    log.warn("host split creation without an active window", .{});
++                    return false;
++                };
++                const surface = window.getActiveSurface() orelse {
++                    log.warn("host split creation without an active surface", .{});
++                    return false;
++                };
++                return surface.as(gtk.Widget).activateAction(
++                    "split-tree.new-split",
++                    "&s",
++                    "right",
++                ) != 0;
++            },
++
++            .window => {
++                Action.newWindow(self, null, Overrides.none) catch |err| {
++                    log.warn("host window creation failed: {}", .{err});
++                    return false;
++                };
++                return true;
++            },
++        }
++    }
++
++    fn hostSendInput(user_data: ?*anyopaque, pane: []const u8, text: []const u8) bool {
++        const self: *Self = @ptrCast(@alignCast(user_data orelse return false));
++        const surface = self.arxantFindSurface(pane) orelse return false;
++        const target = surface.core() orelse return false;
++        target.textCallback(text) catch |err| {
++            log.warn("host send_input failed: {}", .{err});
++            return false;
++        };
++        return true;
++    }
++
++    fn hostFocusPane(user_data: ?*anyopaque, pane: []const u8) void {
++        const self: *Self = @ptrCast(@alignCast(user_data orelse return));
++        const surface = self.arxantFindSurface(pane) orelse return;
++        surface.present();
++        _ = surface.as(gtk.Widget).grabFocus();
++    }
++
++    fn hostClosePane(user_data: ?*anyopaque, pane: []const u8) bool {
++        const self: *Self = @ptrCast(@alignCast(user_data orelse return false));
++        const surface = self.arxantFindSurface(pane) orelse return false;
++        surface.close();
++        return true;
++    }
++
++    fn hostRenamePane(user_data: ?*anyopaque, pane: []const u8, title: []const u8) bool {
++        const self: *Self = @ptrCast(@alignCast(user_data orelse return false));
++        const surface = self.arxantFindSurface(pane) orelse return false;
++        const alloc = self.allocator();
++        const owned = alloc.dupeSentinel(u8, title, 0) catch return false;
++        defer alloc.free(owned);
++        // setTitleOverride copies the value, so the temporary can be released.
++        surface.setTitleOverride(owned);
++        return true;
++    }
++
++    const CaptureTailWriter = struct {
++        ring: []u8,
++        pos: usize = 0,
++        total: usize = 0,
++        interface: std.Io.Writer,
++
++        fn init(ring: []u8, buffer: []u8) CaptureTailWriter {
++            return .{
++                .ring = ring,
++                .interface = .{
++                    .vtable = &.{ .drain = drain },
++                    .buffer = buffer,
++                    .end = 0,
++                },
++            };
++        }
++
++        fn push(self: *CaptureTailWriter, bytes: []const u8) void {
++            if (bytes.len == 0 or self.ring.len == 0) return;
++            self.total +|= bytes.len;
++            if (bytes.len >= self.ring.len) {
++                @memcpy(self.ring, bytes[bytes.len - self.ring.len ..]);
++                self.pos = 0;
++                return;
++            }
++            const first = @min(bytes.len, self.ring.len - self.pos);
++            @memcpy(self.ring[self.pos..][0..first], bytes[0..first]);
++            if (first < bytes.len) {
++                const rem = bytes.len - first;
++                @memcpy(self.ring[0..rem], bytes[first..]);
++                self.pos = rem;
++            } else {
++                self.pos += first;
++                if (self.pos == self.ring.len) self.pos = 0;
++            }
++        }
++
++        fn drain(
++            w: *std.Io.Writer,
++            data: []const []const u8,
++            splat: usize,
++        ) std.Io.Writer.Error!usize {
++            assert(data.len > 0);
++            const self: *CaptureTailWriter = @alignCast(@fieldParentPtr("interface", w));
++            if (w.end > 0) {
++                self.push(w.buffer[0..w.end]);
++                w.end = 0;
++            }
++            var consumed: usize = 0;
++            for (data[0 .. data.len - 1]) |slice| {
++                self.push(slice);
++                consumed = std.math.add(usize, consumed, slice.len) catch return error.WriteFailed;
++            }
++            const pattern = data[data.len - 1];
++            const repeats = @min(splat, if (pattern.len > 0) self.ring.len / pattern.len + 1 else 0);
++            if (splat > repeats and pattern.len > 0) {
++                self.total +|= (splat - repeats) *| pattern.len;
++            }
++            for (0..repeats) |_| {
++                self.push(pattern);
++            }
++            const pattern_bytes = std.math.mul(usize, pattern.len, splat) catch return error.WriteFailed;
++            return std.math.add(usize, consumed, pattern_bytes) catch error.WriteFailed;
++        }
++    };
++
++    fn hostCapturePane(
++        user_data: ?*anyopaque,
++        alloc: Allocator,
++        pane: []const u8,
++        scrollback: usize,
++        max_bytes: usize,
++    ) ?arxant_host.CaptureResult {
++        const self: *Self = @ptrCast(@alignCast(user_data orelse return null));
++        const surface = self.arxantFindSurface(pane) orelse return null;
++        const target = surface.core() orelse return null;
++        if (max_bytes == 0) return null;
++
++        const ring = alloc.alloc(u8, max_bytes) catch return null;
++        defer alloc.free(ring);
++
++        var scratch: [4096]u8 = undefined;
++        var writer = CaptureTailWriter.init(ring, &scratch);
++
++        {
++            target.renderer_state.mutex.lockUncancelable(global.io());
++            defer target.renderer_state.mutex.unlock(global.io());
++
++            const screen = target.io.terminal.screens.active;
++            const active_tl = screen.pages.getTopLeft(.active);
++            const tl: terminal.Pin = switch (active_tl.upOverflow(scrollback)) {
++                .offset => |pin| pin,
++                .overflow => |over| over.end,
++            };
++            const br = screen.pages.getBottomRight(.screen) orelse return null;
++
++            var list_formatter: terminal.formatter.PageListFormatter = .init(&screen.pages, .{
++                .emit = .plain,
++                .unwrap = false,
++                .trim = true,
++            });
++            list_formatter.top_left = tl;
++            list_formatter.bottom_right = br;
++            list_formatter.format(&writer.interface) catch return null;
++            writer.interface.flush() catch return null;
++        }
++
++        const truncated = writer.total > max_bytes;
++        if (!truncated) {
++            const text = alloc.dupe(u8, ring[0..writer.total]) catch return null;
++            return .{ .text = text, .truncated = false };
++        }
++
++        const linear = alloc.alloc(u8, max_bytes) catch return null;
++        defer alloc.free(linear);
++        const first_len = max_bytes - writer.pos;
++        @memcpy(linear[0..first_len], ring[writer.pos..max_bytes]);
++        @memcpy(linear[first_len..], ring[0..writer.pos]);
++
++        // Advance past any orphaned UTF-8 continuation bytes, then drop a
++        // partial leading line when another complete line follows.
++        var start: usize = 0;
++        while (start < linear.len and (linear[start] & 0xC0) == 0x80) : (start += 1) {}
++        if (std.mem.indexOfScalarPos(u8, linear, start, '\n')) |nl| {
++            if (nl + 1 < linear.len) start = nl + 1;
++        }
++
++        const text = alloc.dupe(u8, linear[start..]) catch return null;
++        return .{ .text = text, .truncated = true };
++    }
++
+     /// Returns the core app associated with this application. This is
+     /// not a reference-counted type so you should not store this.
+     pub fn core(self: *Self) *CoreApp {
+@@ -1086,6 +1390,105 @@ pub const Application = extern struct {
+         compat_file.ReadToEndAllocError ||
+         std.mem.Allocator.Error;
+ 
++    const css_file_size_limit = 5 * 1024 * 1024; // 5MB
++
++    fn isValidArxantThemeStem(theme: []const u8) bool {
++        if (theme.len == 0 or std.mem.eql(u8, theme, "none")) return false;
++        for (theme) |ch| {
++            const valid = (ch >= 'a' and ch <= 'z') or
++                (ch >= '0' and ch <= '9') or
++                ch == '-';
++            if (!valid) return false;
++        }
++        return true;
++    }
++
++    fn applyCustomCssBytes(
++        self: *Self,
++        display: *gdk.Display,
++        contents: []const u8,
++    ) Allocator.Error!void {
++        const priv: *Private = self.private();
++        const alloc = self.allocator();
++
++        const bytes = glib.Bytes.new(contents.ptr, contents.len);
++        defer bytes.unref();
++
++        const css_provider = gtk.CssProvider.new();
++        errdefer css_provider.unref();
++
++        _ = gtk.CssProvider.signals.parsing_error.connect(
++            css_provider,
++            *Self,
++            signalCssParsingError,
++            self,
++            .{},
++        );
++
++        try priv.custom_css_providers.append(alloc, css_provider);
++
++        css_provider.loadFromBytes(bytes);
++
++        gtk.StyleContext.addProviderForDisplay(
++            display,
++            css_provider.as(gtk.StyleProvider),
++            gtk.STYLE_PROVIDER_PRIORITY_USER,
++        );
++    }
++
++    fn loadArxantThemeCss(self: *Self, display: *gdk.Display) Allocator.Error!void {
++        const environ = global.environ();
++        const raw_dir = environ.getPosix("ARXANT_TERMINAL_THEME_DIR") orelse return;
++        if (raw_dir.len == 0) return;
++        if (raw_dir[0] != '/') {
++            log.warn("ignoring non-absolute ARXANT_TERMINAL_THEME_DIR={s}", .{raw_dir});
++            return;
++        }
++
++        const theme = environ.getPosix("ARXANT_TERMINAL_THEME") orelse "report-red";
++        if (std.mem.eql(u8, theme, "none")) return;
++        if (!isValidArxantThemeStem(theme)) {
++            log.warn("ignoring invalid ARXANT_TERMINAL_THEME={s}", .{theme});
++            return;
++        }
++
++        const alloc = self.allocator();
++        const dir = std.mem.trimEnd(u8, raw_dir, "/");
++        const path = try std.fmt.allocPrint(alloc, "{s}/{s}.css", .{ dir, theme });
++        defer alloc.free(path);
++
++        const file = std.Io.Dir.openFileAbsolute(
++            global.io(),
++            path,
++            .{},
++        ) catch |err| {
++            log.warn("error opening ARXANT theme CSS {s}: {}", .{ path, err });
++            return;
++        };
++        defer file.close(global.io());
++
++        log.info("loading ARXANT theme CSS path={s}", .{path});
++
++        const contents = compat_file.readToEndAlloc(
++            file,
++            alloc,
++            css_file_size_limit,
++        ) catch |err| switch (err) {
++            error.OutOfMemory => return error.OutOfMemory,
++            error.FileTooBig => {
++                log.warn("ARXANT theme CSS {s} was larger than {Bi}", .{ path, css_file_size_limit });
++                return;
++            },
++            else => {
++                log.warn("error reading ARXANT theme CSS {s}: {}", .{ path, err });
++                return;
++            },
++        };
++        defer alloc.free(contents);
++
++        try self.applyCustomCssBytes(display, contents);
++    }
++
+     fn loadCustomCss(self: *Self) LoadCustomCssError!void {
+         const priv: *Private = self.private();
+         const alloc = self.allocator();
+@@ -1104,6 +1507,9 @@ pub const Application = extern struct {
+         }
+         priv.custom_css_providers.clearRetainingCapacity();
+ 
++        // Load ARXANT theme CSS first so user `gtk-custom-css` overrides still win.
++        try self.loadArxantThemeCss(display);
++
+         const config = priv.config.get();
+         for (config.@"gtk-custom-css".value.items) |p| {
+             const path, const optional = switch (p) {
+@@ -1125,8 +1531,6 @@ pub const Application = extern struct {
+             };
+             defer file.close(global.io());
+ 
+-            const css_file_size_limit = 5 * 1024 * 1024; // 5MB
+-
+             log.info("loading gtk-custom-css path={s}", .{path});
+ 
+             const contents = compat_file.readToEndAlloc(
+@@ -1143,29 +1547,7 @@ pub const Application = extern struct {
+ 
+             defer alloc.free(contents);
+ 
+-            const bytes = glib.Bytes.new(contents.ptr, contents.len);
+-            defer bytes.unref();
+-
+-            const css_provider = gtk.CssProvider.new();
+-            errdefer css_provider.unref();
+-
+-            _ = gtk.CssProvider.signals.parsing_error.connect(
+-                css_provider,
+-                *Self,
+-                signalCssParsingError,
+-                self,
+-                .{},
+-            );
+-
+-            try priv.custom_css_providers.append(alloc, css_provider);
+-
+-            css_provider.loadFromBytes(bytes);
+-
+-            gtk.StyleContext.addProviderForDisplay(
+-                display,
+-                css_provider.as(gtk.StyleProvider),
+-                gtk.STYLE_PROVIDER_PRIORITY_USER,
+-            );
++            try self.applyCustomCssBytes(display, contents);
+         }
+     }
+ 
+@@ -1341,6 +1723,10 @@ pub const Application = extern struct {
+         // Setup our event loop
+         self.startupXev();
+ 
++        // Stand up the ARXANT terminal host before any surface exists, so every
++        // child PTY is spawned with a pane identity from this instance.
++        self.startupArxantHost();
++
+         // Setup some signal handlers. This must happen before anything
+         // that might notify systemd, since with Type=notify-reload systemd
+         // refuses to start us if our reload signal has no handler.
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index 92cd597..5bbb2a9 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -38,6 +38,7 @@ const InspectorWindow = @import("inspector_window.zig").InspectorWindow;
+ const SplitTree = @import("split_tree.zig").SplitTree;
+ const SurfaceScrolledWindow = @import("surface_scrolled_window.zig").SurfaceScrolledWindow;
+ const RenderSurface = @import("render_surface.zig").RenderSurface;
++const arxant_host = @import("../arxant_host.zig");
+ const i18n = @import("../../../os/i18n.zig");
+ const global = @import("../../../global.zig");
+ const gtk_version = @import("../gtk_version.zig");
+@@ -740,6 +741,15 @@ pub const Surface = extern struct {
+         /// Whether primary paste (middle-click paste) is enabled.
+         gtk_enable_primary_paste: bool = true,
+ 
++        /// ARXANT terminal host pane identity. Adopted once, before this
++        /// surface's PTY is spawned, and owned here until dispose.
++        host_binding: ?arxant_host.Binding = null,
++
++        /// Bounded poll that records the PTY foreground process group for a
++        /// pending host launch.
++        host_launch_timer: ?c_uint = null,
++        host_launch_ticks: u32 = 0,
++
+         /// True when a left mouse down was consumed purely for a focus change,
+         /// and the matching left mouse release should also be suppressed.
+         suppress_left_mouse_release: bool = false,
+@@ -1535,6 +1545,12 @@ pub const Surface = extern struct {
+         );
+ 
+         priv.child_exited_overlay.setData(&data);
++
++        // A pending host launch whose child exited must fail closed immediately
++        // instead of holding the launch open until its TTL expires.
++        if (arxantApplication()) |app| {
++            if (app.arxantHost()) |host| host.childExited(self.arxantHostKey());
++        }
+         return true;
+     }
+ 
+@@ -1608,6 +1624,15 @@ pub const Surface = extern struct {
+             try global.environMap();
+         errdefer env.deinit();
+ 
++        // The ARXANT terminal host identity is minted by this GTK process and
++        // exported explicitly below. Strip any inherited value first so a pane
++        // can never address a different host instance (nested terminals would
++        // otherwise leak their parent's socket, session and grant token).
++        for (arxant_host.Host.env_names) |name| _ = env.orderedRemove(name);
++        self.applyArxantHostEnv(&env) catch |err| {
++            log.warn("unable to export ARXANT terminal identity: {}", .{err});
++        };
++
+         if (app.savedLanguage()) |language| {
+             try env.put("LANG", language);
+         } else {
+@@ -1653,6 +1678,110 @@ pub const Surface = extern struct {
+         return env;
+     }
+ 
++    /// Application lookup that tolerates a missing default during shutdown.
++    fn arxantApplication() ?*Application {
++        const app = gio.Application.getDefault() orelse return null;
++        return gobject.ext.cast(Application, app);
++    }
++
++    /// Stable key for this surface in the host's pane registry.
++    fn arxantHostKey(self: *Self) ?*anyopaque {
++        return @ptrCast(self);
++    }
++
++    /// The pane identity this surface adopted, if any.
++    pub fn arxantPane(self: *Self) ?[:0]const u8 {
++        const priv = self.private();
++        if (priv.host_binding) |*binding| return binding.pane_id;
++        return null;
++    }
++
++    /// Adopt (once) and export this pane's own ARXANT terminal identity.
++    fn applyArxantHostEnv(self: *Self, env: *std.process.Environ.Map) !void {
++        const app = Application.default();
++        const host = app.arxantHost() orelse return;
++        const priv = self.private();
++
++        if (priv.host_binding == null) {
++            priv.host_binding = try host.adoptPane(self.arxantHostKey());
++            app.arxantRegisterSurface(self);
++        }
++        if (priv.host_binding) |*binding| try host.putEnv(env, binding);
++
++        // A launched fork tab needs its PTY foreground group recorded before
++        // the child can attach; the PTY is not spawned yet, so poll briefly.
++        if (host.launchNeedsForegroundGroup(self.arxantHostKey())) {
++            self.scheduleHostLaunchPoll();
++        }
++    }
++
++    fn scheduleHostLaunchPoll(self: *Self) void {
++        const priv = self.private();
++        if (priv.host_launch_timer != null) return;
++        // 20 ms for 5 s: a child that cannot reach its foreground group in that
++        // window fails closed when the launch TTL expires.
++        priv.host_launch_ticks = 250;
++        priv.host_launch_timer = glib.timeoutAdd(20, hostLaunchPoll, self);
++    }
++
++    fn hostLaunchPoll(ud: ?*anyopaque) callconv(.c) c_int {
++        const self: *Self = @ptrCast(@alignCast(ud orelse return 0));
++        const priv = self.private();
++
++        const app = arxantApplication() orelse return endHostLaunchPoll(priv);
++        const host = app.arxantHost() orelse return endHostLaunchPoll(priv);
++        const key = self.arxantHostKey();
++        if (!host.launchNeedsForegroundGroup(key)) return endHostLaunchPoll(priv);
++
++        if (self.core()) |target| {
++            if (target.getProcessInfo(.foreground_pid)) |pid| {
++                if (pid > 0 and pid <= std.math.maxInt(u32)) {
++                    host.registerForegroundGroup(key, @intCast(pid));
++                    if (!host.launchNeedsForegroundGroup(key)) {
++                        return endHostLaunchPoll(priv);
++                    }
++                }
++            }
++        }
++
++        if (priv.host_launch_ticks == 0) return endHostLaunchPoll(priv);
++        priv.host_launch_ticks -= 1;
++        return 1; // G_SOURCE_CONTINUE
++    }
++
++    /// Finish the poll from inside its own callback: returning G_SOURCE_REMOVE
++    /// destroys the source, so only the handle has to be dropped.
++    fn endHostLaunchPoll(priv: *Private) c_int {
++        priv.host_launch_timer = null;
++        return 0; // G_SOURCE_REMOVE
++    }
++
++    /// Record this pane's PTY foreground process group for a pending launch.
++    /// Safe to call at any point after the PTY exists; the host ignores it once
++    /// the group is recorded and the launch stopped waiting.
++    fn registerHostForegroundGroup(self: *Self) void {
++        const app = arxantApplication() orelse return;
++        const host = app.arxantHost() orelse return;
++        const key = self.arxantHostKey();
++        if (!host.launchNeedsForegroundGroup(key)) return;
++
++        const target = self.core() orelse return;
++        const pid = target.getProcessInfo(.foreground_pid) orelse return;
++        if (pid == 0 or pid > std.math.maxInt(u32)) return;
++        host.registerForegroundGroup(key, @intCast(pid));
++    }
++
++    /// Destroy the poll source from teardown, where it is not running.
++    fn stopHostLaunchPoll(priv: *Private) c_int {
++        if (priv.host_launch_timer) |timer| {
++            if (glib.Source.remove(timer) == 0) {
++                log.warn("unable to remove ARXANT launch timer", .{});
++            }
++            priv.host_launch_timer = null;
++        }
++        return 0; // G_SOURCE_REMOVE
++    }
++
+     /// Filter out environment variables that start with forbidden prefixes.
+     fn filterSnapPaths(gpa: std.mem.Allocator, env_map: *std.process.Environ.Map) !void {
+         comptime assert(build_config.snap);
+@@ -1779,6 +1908,29 @@ pub const Surface = extern struct {
+         self.private().desktop_notifications.clear(app.allocator());
+     }
+ 
++    /// Return the EGL display for this surface's GDK display, exactly like the
++    /// OpenGL renderer does, so the ARXANT runtime selector can fall back to
++    /// OpenGL when Vulkan is unavailable or the host prefers it.
++    fn getEglDisplay(self: *Self) ?*anyopaque {
++        const gtk_native = self.as(gtk.Widget).getNative() orelse return null;
++        const gdk_surface = gtk_native.getSurface() orelse return null;
++        const gdk_display = gdk_surface.getDisplay();
++
++        if (comptime build_options.wayland) {
++            const gdk_wayland = @import("gdk_wayland");
++            if (gobject.ext.cast(gdk_wayland.WaylandDisplay, gdk_display)) |wl| {
++                return @ptrCast(wl.getEglDisplay());
++            }
++        }
++        if (comptime build_options.x11) {
++            const gdk_x11 = @import("gdk_x11");
++            if (gobject.ext.cast(gdk_x11.X11Display, gdk_display)) |x| {
++                return @ptrCast(x.getEglDisplay());
++            }
++        }
++        return null;
++    }
++
+     pub fn renderDeviceOptions(self: *Self) !renderer.Device.Options {
+         switch (build_config.renderer) {
+             .opengl => {
+@@ -1800,6 +1952,33 @@ pub const Surface = extern struct {
+                 }
+                 return .{};
+             },
++            .arxant => {
++                var options: renderer.Device.Options = .{};
++
++                // Report the EGL display so the runtime selector can fall back
++                // to the OpenGL renderer when Vulkan is unavailable or the
++                // host prefers OpenGL.
++                options.display = self.getEglDisplay();
++
++                // The GL probe must describe the consumer context before the
++                // renderer fixes this surface's transport. An unprobed context
++                // leaves the renderer on CPU-visible frames.
++                var probe: renderer.Device.GlProbe = .{};
++                if (self.private().render_surface.fillGlProbe(&probe)) {
++                    options.gl_probe = probe;
++                }
++
++                // Custom post-shaders are compiled against GLSL and the
++                // OpenGL backend has the most predictable shader pipeline, so
++                // prefer it when the surface requests any.
++                if (self.private().config) |config| {
++                    if (config.get().@"custom-shader".value.items.len > 0) {
++                        options.prefer_opengl = true;
++                    }
++                }
++
++                return options;
++            },
+             .metal => comptime unreachable,
+         }
+     }
+@@ -1893,6 +2072,19 @@ pub const Surface = extern struct {
+     fn dispose(self: *Self) callconv(.c) void {
+         const priv = self.private();
+ 
++        _ = stopHostLaunchPoll(priv);
++
++        // Revoke the pane grant and free the identity before the surface goes
++        // away, so a stale token cannot address a reused pane id.
++        if (arxantApplication()) |app| {
++            app.arxantUnregisterSurface(self);
++            if (priv.host_binding) |*binding| {
++                if (app.arxantHost()) |host| host.releasePane(self.arxantHostKey());
++                binding.deinit(app.allocator());
++            }
++        }
++        priv.host_binding = null;
++
+         self.clearDesktopNotifications();
+ 
+         if (priv.config) |v| {
+@@ -3533,6 +3725,9 @@ pub const Surface = extern struct {
+                 surface.sizeCallback(new_size) catch |err| {
+                     log.warn("error in size callback err={}", .{err});
+                 };
++                // A resize is a cheap extra chance to record the foreground
++                // process group for a launch that is still waiting on it.
++                self.registerHostForegroundGroup();
+                 // Setup our resize overlay if configured
+                 self.resizeOverlaySchedule();
+             }
+diff --git a/src/build/Config.zig b/src/build/Config.zig
+index 2415729..7d36cbe 100644
+--- a/src/build/Config.zig
++++ b/src/build/Config.zig
+@@ -27,6 +27,19 @@ app_runtime: ApprtRuntime = .none,
+ renderer: RendererBackend = .opengl,
+ font_backend: FontBackend = .freetype,
+ 
++/// Path to the ARXANT renderer static library (`libarxant_renderer.a`)
++/// when using `-Drenderer=arxant`.
++arxant_renderer_lib: []const u8 = "../../renderer/target/release/libarxant_renderer.a",
++arxant_renderer_module: []const u8 = "",
++
++/// Include root for C headers used by the GTK terminal host integration.
++arxant_terminal_host_include_root: []const u8 = "",
++
++/// Path to the terminal host static library (`libterminal_host.a`) for GTK
++/// builds. When set, the GTK apprt owns the host identity and starts the
++/// control server (`src/apprt/gtk/arxant_host.zig`).
++arxant_terminal_host_lib: []const u8 = "",
++
+ /// Feature flags
+ x11: bool = false,
+ wayland: bool = false,
+@@ -208,9 +221,44 @@ pub fn init(b: *std.Build, appVersion: []const u8, libVersion: []const u8) !Conf
+     config.renderer = b.option(
+         RendererBackend,
+         "renderer",
+-        "The app runtime to use. Not all values supported on all platforms.",
++        "The renderer backend to use. Not all values supported on all platforms.",
+     ) orelse RendererBackend.default(target.result, wasm_target);
+ 
++    config.arxant_renderer_lib = b.option(
++        []const u8,
++        "arxant-renderer-lib",
++        "Path to libarxant_renderer.a when using -Drenderer=arxant.",
++    ) orelse "../../renderer/target/release/libarxant_renderer.a";
++
++    const arxant_renderer_module = b.option(
++        []const u8,
++        "arxant-renderer-module",
++        "Absolute path to arxant_renderer.zig when using -Drenderer=arxant.",
++    ) orelse "";
++    if (config.renderer == .arxant) {
++        if (arxant_renderer_module.len == 0 or !std.fs.path.isAbsolute(arxant_renderer_module)) {
++            std.log.err("-Darxant-renderer-module must be an absolute path when using -Drenderer=arxant", .{});
++            return error.InvalidArxantRendererModule;
++        }
++        std.Io.Dir.accessAbsolute(b.graph.io, arxant_renderer_module, .{}) catch {
++            std.log.err("ARXANT renderer module does not exist: {s}", .{arxant_renderer_module});
++            return error.InvalidArxantRendererModule;
++        };
++    }
++    config.arxant_renderer_module = arxant_renderer_module;
++
++    config.arxant_terminal_host_lib = b.option(
++        []const u8,
++        "arxant-terminal-host-lib",
++        "Path to libterminal_host.a for the GTK terminal host integration.",
++    ) orelse "";
++
++    config.arxant_terminal_host_include_root = b.option(
++        []const u8,
++        "arxant-terminal-host-include-root",
++        "Include root for C headers used by the GTK terminal host integration.",
++    ) orelse "";
++
+     //---------------------------------------------------------------
+     // Feature Flags
+ 
+diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
+index 394b02d..98429fc 100644
+--- a/src/build/SharedDeps.zig
++++ b/src/build/SharedDeps.zig
+@@ -539,6 +539,42 @@ pub fn add(
+         }
+     }
+ 
++    // GTK owns the terminal host identity (instance/session UUID, pane grant
++    // table, launch registry) and runs the control server from
++    // src/apprt/gtk/arxant_host.zig, so the host archive and its dependencies
++    // must be linked for any GTK build that ships the integration.
++    if (self.config.app_runtime == .gtk and self.config.arxant_terminal_host_lib.len > 0) {
++        const host_lib_path: std.Build.LazyPath = if (std.fs.path.isAbsolute(
++            self.config.arxant_terminal_host_lib,
++        ))
++            .{ .cwd_relative = self.config.arxant_terminal_host_lib }
++        else
++            b.path(self.config.arxant_terminal_host_lib);
++
++        if (self.config.arxant_terminal_host_include_root.len > 0) {
++            const host_include_path: std.Build.LazyPath = if (std.fs.path.isAbsolute(
++                self.config.arxant_terminal_host_include_root,
++            ))
++                .{ .cwd_relative = self.config.arxant_terminal_host_include_root }
++            else
++                b.path(self.config.arxant_terminal_host_include_root);
++            step.root_module.addIncludePath(host_include_path);
++        }
++
++        step.root_module.addObjectFile(host_lib_path);
++        try static_libs.append(b.allocator, host_lib_path);
++
++        // jansson builds/parses every protocol envelope; glib supplies the main
++        // context the GTK bridge marshals callbacks onto; epoxy supplies the GL
++        // dispatch the opaque-FD import path needs beyond the GDK context.
++        step.root_module.linkSystemLibrary("glib-2.0", dynamic_link_opts);
++        step.root_module.linkSystemLibrary("jansson", dynamic_link_opts);
++        step.root_module.linkSystemLibrary("pthread", dynamic_link_opts);
++        step.root_module.linkSystemLibrary("epoxy", dynamic_link_opts);
++        // render_surface.zig calls the GL entry points and EXT_external_objects directly.
++        step.root_module.linkSystemLibrary("GL", dynamic_link_opts);
++    }
++
+     if (b.lazyDependency("vaxis", .{
+         .target = target,
+         .optimize = optimize,
+@@ -683,7 +719,7 @@ pub fn add(
+ 
+     // If we're building an exe then we have additional dependencies.
+     if (step.kind != .lib) {
+-        if (self.config.renderer == .opengl) {
++        if (self.config.renderer == .opengl or self.config.renderer == .arxant) {
+             // We always statically compile glad
+             step.root_module.addIncludePath(b.path("vendor/glad/include/"));
+             step.root_module.addCSourceFile(.{

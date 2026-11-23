@@ -1,0 +1,15 @@
+[package]
+name = "arxant-renderer"
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-SRSL-1.1"
+description = "Narrow C ABI offscreen Vulkan adapter for ARXANT Terminal"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+ash = "0.38"
+sugarloaf = { path = "../vendor/rio/sugarloaf", default-features = false }
+
+[dev-dependencies]

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "snapshot_hash_algorithm": "sha256-path-mode-content-v1",
+  "sources": {
+    "arxant": {
+      "url": "https://github.com/SWORDIntel/ARXANT.git",
+      "commit": "9514eba5052dcb6bc11f476a79986d53d7708570",
+      "snapshot_sha256": "8283eeaf69d6168dd1084f079508505ce81600fd51b5ccfa968a9f08d71bd479"
+    },
+    "ghostty": {
+      "url": "https://github.com/ghostty-org/ghostty.git",
+      "tag": "v1.4.0",
+      "commit": "83fb95624b0439ee660c2679b43b38c8b63769cd",
+      "snapshot_sha256": "d2c8ed62d5f36bf29829b1496d4876c1844a038a0185e2cc5fcad1ecdc7ffa40"
+    },
+    "rio": {
+      "url": "https://github.com/raphamorim/rio.git",
+      "tag": "v0.5.30",
+      "commit": "72e05649327a941373bf61eda587a6ac8f80209d",
+      "snapshot_sha256": "e317906980a088fd3afcea479a9cb4c8c9a56b812949e75a02ffde62f8ac63c1"
+    }
+  }
+}

@@ -1,0 +1,1155 @@
+#![cfg(unix)]
+
+mod child;
+#[cfg(target_os = "macos")]
+mod macos;
+mod signals;
+pub use child::{Child, ChildTerminator};
+
+extern crate libc;
+
+use crate::{ChildEvent, EventedPty, ProcessReadWrite, Winsize, WinsizeBuilder};
+use corcovado::unix::EventedFd;
+#[cfg(target_os = "macos")]
+use macos::*;
+use signal_hook::consts as sigconsts;
+use signals::Signals;
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io;
+use std::io::Error;
+use std::mem::MaybeUninit;
+use std::ops::Deref;
+use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::ptr;
+
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+const TIOCSWINSZ: libc::c_ulong = 0x5414;
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+const TIOCSWINSZ: libc::c_int = 0x5414;
+#[cfg(target_os = "freebsd")]
+const TIOCSWINSZ: libc::c_ulong = 0x80087467;
+#[cfg(target_os = "macos")]
+const TIOCSWINSZ: libc::c_ulong = 2148037735;
+
+#[link(name = "util")]
+extern "C" {
+    fn forkpty(
+        main: *mut libc::c_int,
+        name: *mut libc::c_char,
+        termp: *const libc::termios,
+        winsize: *const Winsize,
+    ) -> libc::pid_t;
+
+    fn openpty(
+        main: *mut libc::c_int,
+        child: *mut libc::c_int,
+        name: *mut libc::c_char,
+        termp: *const libc::termios,
+        winsize: *const Winsize,
+    ) -> libc::pid_t;
+
+    fn ptsname(fd: *mut libc::c_int) -> *mut libc::c_char;
+}
+
+/// Export `envs` in the forked child before exec. Runs post-fork, so
+/// keep it to setenv: the allocations match what `default_shell_command`
+/// already does on this path.
+fn set_child_envs(envs: &[(String, String)]) {
+    for (key, value) in envs {
+        let (Ok(key), Ok(value)) =
+            (CString::new(key.as_str()), CString::new(value.as_str()))
+        else {
+            continue;
+        };
+        unsafe {
+            libc::setenv(key.as_ptr(), value.as_ptr(), 1);
+        }
+    }
+}
+
+fn default_shell_command(shell: &str, args: &[String]) {
+    // Ignored signal dispositions survive exec (unlike caught
+    // handlers), so the shell inherits whatever the launcher left
+    // ignored: SIGINT/SIGQUIT from a background-job launch, and
+    // SIGPIPE which the Rust runtime always sets to ignore. Reset
+    // the full set to default before exec.
+    unsafe {
+        libc::signal(libc::SIGABRT, libc::SIG_DFL);
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::signal(libc::SIGBUS, libc::SIG_DFL);
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        libc::signal(libc::SIGFPE, libc::SIG_DFL);
+        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        libc::signal(libc::SIGILL, libc::SIG_DFL);
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+        libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        libc::signal(libc::SIGTRAP, libc::SIG_DFL);
+    }
+
+    let program = match CString::new(shell) {
+        Ok(program) => program,
+        Err(_) => return,
+    };
+
+    // argv[0] is the program itself, except on macOS with no custom
+    // args: there a bare shell becomes a login shell via the classic
+    // convention of prefixing argv[0] with '-' (what login(1) does),
+    // which every shell understands without flag parsing.
+    #[allow(unused_mut)]
+    let mut arg0 = program.clone();
+    #[cfg(target_os = "macos")]
+    if args.is_empty() {
+        let name = shell.rsplit('/').next().unwrap_or(shell);
+        if let Ok(login_arg0) = CString::new(format!("-{name}")) {
+            arg0 = login_arg0;
+        }
+    }
+    let mut argv_owned: Vec<CString> = vec![arg0];
+    for arg in args {
+        match CString::new(arg.as_str()) {
+            Ok(arg) => argv_owned.push(arg),
+            Err(_) => return,
+        }
+    }
+
+    // execvp requires a null-terminated argv.
+    let mut argv: Vec<*const libc::c_char> =
+        argv_owned.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
+
+    unsafe {
+        libc::execvp(program.as_ptr(), argv.as_ptr());
+    }
+}
+
+pub struct Pty {
+    pub child: Child,
+    file: File,
+    token: corcovado::Token,
+    signals_token: corcovado::Token,
+    signals: Signals,
+    child_event_emitted: bool,
+}
+
+impl Deref for Pty {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl io::Write for Pty {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match unsafe {
+            libc::write(
+                *self.child,
+                buf.as_ptr() as *const _,
+                buf.len() as libc::size_t,
+            )
+        } {
+            n if n >= 0 => Ok(n as usize),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl io::Read for Pty {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match unsafe {
+            libc::read(
+                *self.child,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as libc::size_t,
+            )
+        } {
+            n if n >= 0 => Ok(n as usize),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+impl ProcessReadWrite for Pty {
+    type Reader = File;
+    type Writer = File;
+
+    #[inline]
+    fn reader(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    #[inline]
+    fn read_token(&self) -> corcovado::Token {
+        self.token
+    }
+
+    #[inline]
+    fn writer(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    #[inline]
+    fn write_token(&self) -> corcovado::Token {
+        self.token
+    }
+
+    #[inline]
+    fn set_winsize(&mut self, winsize: WinsizeBuilder) -> Result<(), std::io::Error> {
+        self.child.set_winsize(winsize)
+    }
+
+    #[inline]
+    fn register(
+        &mut self,
+        poll: &corcovado::Poll,
+        token: &mut dyn Iterator<Item = corcovado::Token>,
+        interest: corcovado::Ready,
+        poll_opts: corcovado::PollOpt,
+    ) -> io::Result<()> {
+        self.token = token.next().unwrap();
+        poll.register(
+            &EventedFd(&self.file.as_raw_fd()),
+            self.token,
+            interest,
+            poll_opts,
+        )?;
+
+        self.signals_token = token.next().unwrap();
+        poll.register(
+            &self.signals,
+            self.signals_token,
+            corcovado::Ready::readable(),
+            corcovado::PollOpt::level(),
+        )
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &corcovado::Poll,
+        interest: corcovado::Ready,
+        poll_opts: corcovado::PollOpt,
+    ) -> io::Result<()> {
+        poll.reregister(
+            &EventedFd(&self.file.as_raw_fd()),
+            self.token,
+            interest,
+            poll_opts,
+        )?;
+
+        poll.reregister(
+            &self.signals,
+            self.signals_token,
+            corcovado::Ready::readable(),
+            corcovado::PollOpt::level(),
+        )
+    }
+
+    fn deregister(&mut self, poll: &corcovado::Poll) -> io::Result<()> {
+        poll.deregister(&EventedFd(&self.file.as_raw_fd()))?;
+        poll.deregister(&self.signals)
+    }
+}
+
+// From alacritty: https://github.com/alacritty/alacritty/blob/2df8f860b960d7c96efaf4f059fe2fbbdce82bcc/alacritty_terminal/src/tty/mod.rs#L83
+/// Check if a terminfo entry exists on the system.
+pub fn terminfo_exists(terminfo: &str) -> bool {
+    // Get first terminfo character for the parent directory.
+    let first = terminfo.get(..1).unwrap_or_default();
+    let first_hex = format!("{:x}", first.chars().next().unwrap_or_default() as usize);
+
+    // Return true if the terminfo file exists at the specified location.
+    macro_rules! check_path {
+        ($path:expr) => {
+            if $path.join(first).join(terminfo).exists()
+                || $path.join(&first_hex).join(terminfo).exists()
+            {
+                return true;
+            }
+        };
+    }
+
+    if let Some(dir) = std::env::var_os("TERMINFO") {
+        check_path!(PathBuf::from(&dir));
+    } else if let Some(home) = dirs::home_dir() {
+        check_path!(home.join(".terminfo"));
+    }
+
+    if let Ok(dirs) = std::env::var("TERMINFO_DIRS") {
+        for dir in dirs.split(':') {
+            check_path!(PathBuf::from(dir));
+        }
+    }
+
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        let path = PathBuf::from(prefix);
+        check_path!(path.join("etc/terminfo"));
+        check_path!(path.join("lib/terminfo"));
+        check_path!(path.join("share/terminfo"));
+    }
+
+    check_path!(PathBuf::from("/etc/terminfo"));
+    check_path!(PathBuf::from("/lib/terminfo"));
+    check_path!(PathBuf::from("/usr/share/terminfo"));
+    check_path!(PathBuf::from("/boot/system/data/terminfo"));
+
+    // No valid terminfo path has been found.
+    false
+}
+
+pub fn create_termp(utf8: bool) -> libc::termios {
+    // musl libc does not provide c_ispeed and c_ospeed fields in struct termios.
+    #[cfg(target_os = "linux")]
+    let mut term = libc::termios {
+        c_iflag: libc::ICRNL | libc::IXON | libc::IXANY | libc::IMAXBEL | libc::BRKINT,
+        c_oflag: libc::OPOST | libc::ONLCR,
+        c_cflag: libc::CREAD | libc::CS8 | libc::HUPCL,
+        c_lflag: libc::ICANON
+            | libc::ISIG
+            | libc::IEXTEN
+            | libc::ECHO
+            | libc::ECHOE
+            | libc::ECHOK
+            | libc::ECHOKE
+            | libc::ECHOCTL,
+        c_cc: Default::default(),
+        #[cfg(not(target_env = "musl"))]
+        c_ispeed: Default::default(),
+        #[cfg(not(target_env = "musl"))]
+        c_ospeed: Default::default(),
+        #[cfg(target_env = "musl")]
+        __c_ispeed: Default::default(),
+        #[cfg(target_env = "musl")]
+        __c_ospeed: Default::default(),
+        c_line: 0,
+    };
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let mut term = libc::termios {
+        c_iflag: libc::ICRNL | libc::IXON | libc::IXANY | libc::IMAXBEL | libc::BRKINT,
+        c_oflag: libc::OPOST | libc::ONLCR,
+        c_cflag: libc::CREAD | libc::CS8 | libc::HUPCL,
+        c_lflag: libc::ICANON
+            | libc::ISIG
+            | libc::IEXTEN
+            | libc::ECHO
+            | libc::ECHOE
+            | libc::ECHOK
+            | libc::ECHOKE
+            | libc::ECHOCTL,
+        c_cc: Default::default(),
+        c_ispeed: Default::default(),
+        c_ospeed: Default::default(),
+    };
+
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        // Enable utf8 support if requested
+        if utf8 {
+            term.c_iflag |= libc::IUTF8;
+        }
+    }
+
+    // Set supported terminal characters
+    term.c_cc[libc::VEOF] = 4;
+    term.c_cc[libc::VEOL] = 255;
+    term.c_cc[libc::VEOL2] = 255;
+    term.c_cc[libc::VERASE] = 0x7f;
+    term.c_cc[libc::VWERASE] = 23;
+    term.c_cc[libc::VKILL] = 21;
+    term.c_cc[libc::VREPRINT] = 18;
+    term.c_cc[libc::VINTR] = 3;
+    term.c_cc[libc::VQUIT] = 0x1c;
+    term.c_cc[libc::VSUSP] = 26;
+    term.c_cc[libc::VSTART] = 17;
+    term.c_cc[libc::VSTOP] = 19;
+    term.c_cc[libc::VLNEXT] = 22;
+    term.c_cc[libc::VDISCARD] = 15;
+    term.c_cc[libc::VMIN] = 1;
+    term.c_cc[libc::VTIME] = 0;
+
+    #[cfg(target_os = "macos")]
+    {
+        term.c_cc[libc::VDSUSP] = 25;
+        term.c_cc[libc::VSTATUS] = 20;
+    }
+
+    // The BSD/XNU tty layer sizes the output-queue water marks from the
+    // baud rate (`ttsetwater`: cps = ospeed / 10). A zero speed clamps
+    // the queue to its ~100-byte floor, so every slave write hands the
+    // reader a ~150-byte sliver through a read+poll round trip each,
+    // capping PTY drain throughput at a fraction of what the kernel can
+    // move. B230400 saturates the clamp and yields the maximum queue.
+    // Linux ptys size their buffers independently of baud; there the
+    // speed is report-only (stty, ncurses baudrate()), and a zero would
+    // read as "0 baud", so it is set everywhere.
+    unsafe {
+        if libc::cfsetspeed(&mut term, libc::B230400) != 0 {
+            tracing::warn!(
+                "cfsetspeed(B230400) failed; pty output queue stays at the minimum"
+            );
+        }
+    }
+
+    term
+}
+
+#[derive(Default)]
+struct ShellUser {
+    user: String,
+    home: String,
+    shell: String,
+}
+
+impl ShellUser {
+    /// look for shell, username, longname, and home dir in the respective environment variables
+    /// before falling back on looking in to `passwd`.
+    #[allow(clippy::question_mark)]
+    fn from_env() -> Result<Self, Error> {
+        let mut buf = [0; 1024];
+        let pw = get_pw_entry(&mut buf);
+
+        let user = match std::env::var("USER") {
+            Ok(user) => user,
+            Err(_) => match pw {
+                Ok(ref pw) => pw.name.to_owned(),
+                Err(err) => return Err(err),
+            },
+        };
+
+        let home = match std::env::var("HOME") {
+            Ok(home) => home,
+            Err(_) => match pw {
+                Ok(ref pw) => pw.dir.to_owned(),
+                Err(err) => return Err(err),
+            },
+        };
+
+        #[allow(unused_mut)]
+        let mut shell = match std::env::var("SHELL") {
+            Ok(env_shell) => env_shell,
+            Err(_) => match pw {
+                Ok(ref pw) => pw.shell.to_owned(),
+                Err(err) => return Err(err),
+            },
+        };
+
+        Ok(Self { user, home, shell })
+    }
+}
+
+///
+/// Build the argv passed to login(1) on macOS.
+///
+/// The shell always becomes a login shell through a bash intermediate
+/// that execs it with `-l`, which prepends the dash to argv[0]. The
+/// shell program rides as `$0` and any args as `"$@"`, so no quoting
+/// or word splitting can touch them (this also keeps login semantics
+/// when integration or the user adds args to the default shell). bash
+/// runs with `--noprofile --norc` so user startup files cannot
+/// interfere with the exec.
+#[cfg(any(target_os = "macos", test))]
+fn login_argv(
+    hushlogin: bool,
+    username: &str,
+    shell_program: &str,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv: Vec<String> = Vec::with_capacity(args.len() + 8);
+
+    // -f: Bypasses authentication for already-logged-in user
+    // -l: Skips changing directory to $HOME
+    // -p: Preserves environment
+    // -q: Act as if .hushlogin exists
+    if hushlogin {
+        argv.push("-q".to_string());
+    }
+    argv.push("-flp".to_string());
+    argv.push(username.to_string());
+
+    argv.push("/bin/bash".to_string());
+    argv.push("--noprofile".to_string());
+    argv.push("--norc".to_string());
+    argv.push("-c".to_string());
+    argv.push(r#"exec -l "$0" "$@""#.to_string());
+    argv.push(shell_program.to_string());
+    argv.extend(args.iter().cloned());
+
+    argv
+}
+
+/// Creates a pseudoterminal using spawn.
+///
+/// The [`create_pty`] creates a pseudoterminal with similar behavior as tty,
+/// which is a command in Unix and Unix-like operating systems to print the file name of the
+/// terminal connected to standard input. tty stands for TeleTYpewriter.
+///
+/// `env`, when given, is applied on top of the inherited environment,
+/// overriding inherited variables of the same name. `None` inherits as-is.
+///
+/// `shell` of `None` means no program was configured: the user's default shell
+/// is looked up and, on macOS, wrapped in `/usr/bin/login` so the child gets a
+/// login session. A caller that names a program gets exactly that program,
+/// spawned directly, with no `login` in between.
+///
+/// It returns two [`Pty`] along with respective process name [`String`] and process id (`libc::pid_`)
+///
+#[allow(clippy::too_many_arguments)]
+pub fn create_pty_with_spawn(
+    shell: Option<&str>,
+    args: Vec<String>,
+    working_directory: &Option<String>,
+    env: Option<Vec<(String, String)>>,
+    columns: u16,
+    rows: u16,
+    width: u16,
+    height: u16,
+) -> Result<Pty, Error> {
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    let mut is_controling_terminal = true;
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let is_controling_terminal = true;
+
+    let mut main: libc::c_int = 0;
+    let mut child: libc::c_int = 0;
+    let winsize = Winsize {
+        ws_row: rows as libc::c_ushort,
+        ws_col: columns as libc::c_ushort,
+        ws_xpixel: width as libc::c_ushort,
+        ws_ypixel: height as libc::c_ushort,
+    };
+    let term = create_termp(true);
+
+    let mut open = || unsafe {
+        openpty(
+            &mut main as *mut _,
+            &mut child as *mut _,
+            ptr::null_mut(),
+            &term as *const libc::termios,
+            &winsize as *const _,
+        )
+    };
+
+    // openpty fails transiently when many PTYs open concurrently (seen
+    // on macOS under parallel spawns, with garbage errno); a brief retry
+    // absorbs it instead of surfacing a dead surface to the embedder.
+    let mut res = open();
+    for _ in 0..3 {
+        if res >= 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        res = open();
+    }
+
+    if res < 0 {
+        return Err(Error::other(format!(
+            "openpty failed: {}",
+            Error::last_os_error()
+        )));
+    }
+
+    // Own both descriptors before any fallible setup so every error path
+    // closes them, including command and signal registration failures.
+    let file = unsafe { File::from_raw_fd(main) };
+    let owned_child = unsafe { OwnedFd::from_raw_fd(child) };
+    set_cloexec(main)?;
+    set_cloexec(child)?;
+
+    let user = match ShellUser::from_env() {
+        Ok(data) => data,
+        Err(..) => ShellUser {
+            shell: shell.unwrap_or_default().to_string(),
+            ..Default::default()
+        },
+    };
+
+    // No program means the caller wants the user's default shell, which is the
+    // only case that goes through `login`. A named program is spawned as given.
+    let uses_default_shell = shell.is_none();
+    let shell_program = shell.unwrap_or(&user.shell);
+
+    tracing::info!("spawn {:?} {:?}", shell_program, args);
+
+    let mut builder = {
+        #[cfg(target_os = "macos")]
+        {
+            if uses_default_shell {
+                // On macOS, use /usr/bin/login to ensure proper login shell environment
+                // This ensures PATH includes directories like /usr/local/bin
+                let hushlogin =
+                    std::path::Path::new(&user.home).join(".hushlogin").exists();
+
+                let mut login_cmd = Command::new("/usr/bin/login");
+                login_cmd.args(login_argv(hushlogin, &user.user, shell_program, &args));
+
+                login_cmd
+            } else {
+                let mut cmd = Command::new(shell_program);
+                cmd.args(args);
+                cmd
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut cmd = Command::new(shell_program);
+            cmd.args(args);
+            cmd
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        // If running inside a flatpak sandbox.
+        // Must retrieve $SHELL from outside the sandbox, so ask the host.
+        if std::path::PathBuf::from("/.flatpak-info").exists() {
+            builder = Command::new("flatpak-spawn");
+
+            let mut with_args = vec![
+                "--host".to_string(),
+                "--watch-bus".to_string(),
+                "--env=COLORTERM=truecolor".to_string(),
+                "--env=TERM=rio".to_string(),
+            ];
+
+            // Only `--env=` crosses the sandbox boundary: variables set
+            // on flatpak-spawn itself never reach the host process.
+            if let Some(env) = &env {
+                for (key, value) in env {
+                    with_args.push(format!("--env={key}={value}"));
+                }
+            }
+
+            if let Some(directory) = working_directory {
+                with_args.push(format!(
+                    "--directory={}",
+                    std::path::Path::new(directory).display()
+                ));
+            }
+
+            let output = std::process::Command::new("flatpak-spawn")
+                .args(["--host", "sh", "-c", "echo $SHELL"])
+                .output()?;
+            let shell = String::from_utf8_lossy(&output.stdout);
+
+            with_args.push(shell.trim().to_string());
+            with_args.push("-l".to_string());
+
+            builder.args(with_args);
+
+            is_controling_terminal = false;
+        }
+    }
+
+    // Setup child stdin/stdout/stderr as child fd of PTY.
+    // Each Stdio owns a distinct descriptor and closes it when dropped.
+
+    builder.stdin(owned_child.try_clone()?);
+    builder.stderr(owned_child.try_clone()?);
+    builder.stdout(owned_child);
+
+    builder.env("USER", user.user);
+    builder.env("HOME", user.home);
+    if let Some(env) = env {
+        builder.envs(env);
+    }
+
+    unsafe {
+        builder.pre_exec(move || {
+            // Create a new process group.
+            let err = libc::setsid();
+            if err == -1 {
+                return Err(Error::last_os_error());
+            }
+
+            if is_controling_terminal {
+                set_controlling_terminal(child)?;
+            }
+
+            // No longer need child/main fds.
+            libc::close(child);
+            libc::close(main);
+
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGALRM, libc::SIG_DFL);
+
+            // The embedding process may run with signals blocked (e.g. on a
+            // background thread); the child must not inherit that mask or
+            // Ctrl-C and friends stop working in the spawned shell.
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+
+            Ok(())
+        });
+    }
+
+    // Handle set working directory option.
+    if let Some(dir) = &working_directory {
+        builder.current_dir(dir);
+    }
+
+    // Prepare signal handling before spawning child.
+    let signals = Signals::new([sigconsts::SIGCHLD])?;
+
+    match builder.spawn() {
+        Ok(child_process) => {
+            let ptsname: String = tty_ptsname(main).unwrap_or_else(|_| "".to_string());
+            let child_unix = Child::new(
+                main,
+                child_process.id() as libc::pid_t,
+                ptsname,
+                Some(child_process),
+            );
+
+            unsafe {
+                set_nonblocking(main);
+            }
+
+            Ok(Pty {
+                child: child_unix,
+                child_event_emitted: false,
+                file,
+                token: corcovado::Token::from(0),
+                signals,
+                signals_token: corcovado::Token::from(0),
+            })
+        }
+        Err(err) => Err(Error::new(
+            err.kind(),
+            format!(
+                "Failed to spawn command '{}': {}",
+                builder.get_program().to_string_lossy(),
+                err
+            ),
+        )),
+    }
+}
+
+///
+/// Creates a pseudoterminal using fork.
+///
+/// The [`create_pty`] creates a pseudoterminal with similar behavior as tty,
+/// which is a command in Unix and Unix-like operating systems to print the file name of the
+/// terminal connected to standard input. tty stands for TeleTYpewriter.
+///
+/// It returns two [`Pty`] along with respective process name [`String`] and process id (`libc::pid_`)
+///
+/// The shell a spawn falls back to when none is configured: `$SHELL`,
+/// else the passwd entry. Public so per-shell decisions made before
+/// spawning (title program name, shell integration) match what
+/// actually spawns.
+pub fn default_shell_program() -> String {
+    ShellUser::from_env()
+        .map(|user| user.shell)
+        .unwrap_or_default()
+}
+
+pub fn create_pty_with_fork(
+    shell: Option<&str>,
+    args: &[String],
+    envs: &[(String, String)],
+    columns: u16,
+    rows: u16,
+    width: u16,
+    height: u16,
+) -> Result<Pty, Error> {
+    let mut main = 0;
+    let winsize = Winsize {
+        ws_row: rows as libc::c_ushort,
+        ws_col: columns as libc::c_ushort,
+        ws_xpixel: width as libc::c_ushort,
+        ws_ypixel: height as libc::c_ushort,
+    };
+    let term = create_termp(true);
+
+    let user = match ShellUser::from_env() {
+        Ok(data) => data,
+        Err(..) => ShellUser {
+            shell: shell.unwrap_or_default().to_string(),
+            ..Default::default()
+        },
+    };
+
+    let shell_program = shell.unwrap_or_else(|| {
+        tracing::info!("no shell configured, will retrieve from env");
+        &user.shell
+    });
+
+    tracing::info!("fork {:?}", shell_program);
+
+    let signals = Signals::new([sigconsts::SIGCHLD])?;
+
+    match unsafe {
+        forkpty(
+            &mut main as *mut _,
+            ptr::null_mut(),
+            &term as *const libc::termios,
+            &winsize as *const _,
+        )
+    } {
+        0 => {
+            set_child_envs(envs);
+            default_shell_command(shell_program, args);
+            // Never return into the terminal application in the forked child
+            // when exec fails, or run the parent's destructors there.
+            unsafe { libc::_exit(127) }
+        }
+        id if id > 0 => {
+            let file = unsafe { File::from_raw_fd(main) };
+            if let Err(err) = set_cloexec(main) {
+                tracing::warn!("failed to set close-on-exec on the pty: {err}");
+            }
+            // TODO: Currently we fork the process and don't wait to know if led to failure
+            // Whenever it happens it will just simply shut down the teletyperwriter
+            // In the future add an option to check before release the method
+            let ptsname: String = tty_ptsname(main).unwrap_or_else(|_| "".to_string());
+            let child = Child::new(main, id, ptsname, None);
+
+            unsafe {
+                set_nonblocking(main);
+            }
+
+            Ok(Pty {
+                child,
+                child_event_emitted: false,
+                signals,
+                file,
+                token: corcovado::Token(0),
+                signals_token: corcovado::Token(0),
+            })
+        }
+        _ => Err(Error::other(format!(
+            "forkpty failed using {shell_program}"
+        ))),
+    }
+}
+
+/// Really only needed on BSD, but should be fine elsewhere.
+fn set_controlling_terminal(fd: libc::c_int) -> Result<(), Error> {
+    let res = unsafe {
+        // TIOSCTTY changes based on platform and the `ioctl` call is different
+        // based on architecture (32/64). So a generic cast is used to make sure
+        // there are no issues. To allow such a generic cast the clippy warning
+        // is disabled.
+        #[allow(clippy::cast_lossless)]
+        libc::ioctl(fd, libc::TIOCSCTTY as _, 0)
+    };
+
+    if res < 0 {
+        return Err(Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+/// Marks `fd` close-on-exec. openpty and forkpty return descriptors
+/// without it, so every shell spawned later would inherit the pty of
+/// each terminal already open and keep it from hanging up on close.
+fn set_cloexec(fd: libc::c_int) -> Result<(), Error> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+    {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+// https://man7.org/linux/man-pages/man2/fcntl.2.html
+unsafe fn set_nonblocking(fd: libc::c_int) {
+    use libc::{fcntl, F_GETFL, F_SETFL, O_NONBLOCK};
+
+    let res = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    assert_eq!(res, 0);
+}
+
+pub fn command_per_pid(pid: libc::pid_t) -> String {
+    let current_process_name = Command::new("ps")
+        .arg("-p")
+        .arg(format!("{pid:}"))
+        .arg("-o")
+        .arg("comm=")
+        .output()
+        .expect("failed to execute process")
+        .stdout;
+
+    std::str::from_utf8(&current_process_name)
+        .unwrap_or("")
+        .to_string()
+}
+
+impl EventedPty for Pty {
+    fn shutdown(&mut self) -> io::Result<()> {
+        self.child.terminate()
+    }
+
+    #[inline]
+    fn next_child_event(&mut self) -> Option<ChildEvent> {
+        if self.child_event_emitted {
+            return None;
+        }
+        self.signals.pending().next().and_then(|signal| {
+            if signal != sigconsts::SIGCHLD {
+                return None;
+            }
+
+            let event = self.child.poll_exit().ok().flatten()?;
+            self.child_event_emitted = true;
+            Some(event)
+        })
+    }
+
+    #[inline]
+    fn child_event_token(&self) -> corcovado::Token {
+        self.signals_token
+    }
+}
+
+#[derive(Debug)]
+struct Passwd<'a> {
+    name: &'a str,
+    dir: &'a str,
+    shell: &'a str,
+}
+
+/// Return a Passwd struct with pointers into the provided buf.
+///
+/// # Unsafety
+///
+/// If `buf` is changed while `Passwd` is alive, bad thing will almost certainly happen.
+fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>, Error> {
+    // Create zeroed passwd struct.
+    let mut entry: MaybeUninit<libc::passwd> = MaybeUninit::uninit();
+
+    let mut res: *mut libc::passwd = ptr::null_mut();
+
+    // Try and read the pw file.
+    let uid = unsafe { libc::getuid() };
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr() as *mut _,
+            buf.len(),
+            &mut res,
+        )
+    };
+    let entry = unsafe { entry.assume_init() };
+
+    if status < 0 {
+        return Err(Error::other("getpwuid_r failed"));
+    }
+
+    if res.is_null() {
+        return Err(Error::other("pw not found"));
+    }
+
+    // Sanity check.
+    assert_eq!(entry.pw_uid, uid);
+
+    // Build a borrowed Passwd struct.
+    Ok(Passwd {
+        name: unsafe { CStr::from_ptr(entry.pw_name).to_str().unwrap() },
+        dir: unsafe { CStr::from_ptr(entry.pw_dir).to_str().unwrap() },
+        shell: unsafe { CStr::from_ptr(entry.pw_shell).to_str().unwrap() },
+    })
+}
+
+/// Unsafe
+/// Return tty pts name [`String`]
+///
+/// # Safety
+///
+/// This function is unsafe because it contains the usage of `libc::ptsname`
+/// from libc that's naturally unsafe.
+pub fn tty_ptsname(fd: libc::c_int) -> Result<String, String> {
+    let c_str: &CStr = unsafe {
+        let name_ptr = ptsname(fd as *mut _);
+        CStr::from_ptr(name_ptr)
+    };
+    let str_slice: &str = c_str.to_str().unwrap();
+    let str_buf: String = str_slice.to_owned();
+
+    Ok(str_buf)
+}
+
+pub fn foreground_process_name(main_fd: RawFd, shell_pid: u32) -> String {
+    let mut pid = unsafe { libc::tcgetpgrp(main_fd) };
+    if pid < 0 {
+        pid = shell_pid as libc::pid_t;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    let comm_path = format!("/proc/{pid}/comm");
+    #[cfg(target_os = "freebsd")]
+    let comm_path = format!("/compat/linux/proc/{pid}/comm");
+
+    #[cfg(not(target_os = "macos"))]
+    let name = match std::fs::read(comm_path) {
+        Ok(comm_str) => String::from_utf8_lossy(&comm_str)
+            .trim_end()
+            .parse()
+            .unwrap_or_default(),
+        Err(..) => String::from(""),
+    };
+
+    #[cfg(target_os = "macos")]
+    let name = macos_process_name(pid);
+
+    name
+}
+
+pub fn foreground_process_path(
+    main_fd: RawFd,
+    shell_pid: u32,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let mut pid = unsafe { libc::tcgetpgrp(main_fd) };
+    if pid < 0 {
+        pid = shell_pid as libc::pid_t;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    let link_path = format!("/proc/{pid}/cwd");
+    #[cfg(target_os = "freebsd")]
+    let link_path = format!("/compat/linux/proc/{pid}/cwd");
+
+    #[cfg(not(target_os = "macos"))]
+    let cwd = std::fs::read_link(link_path)?;
+
+    #[cfg(target_os = "macos")]
+    let cwd = macos_cwd(pid)?;
+
+    Ok(cwd)
+}
+
+/// Start a new process in the background.
+pub fn spawn_daemon<I, S>(
+    program: &str,
+    args: I,
+    main_fd: RawFd,
+    shell_pid: u32,
+) -> io::Result<()>
+where
+    I: IntoIterator<Item = S> + Copy,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(cwd) = foreground_process_path(main_fd, shell_pid) {
+        command.current_dir(cwd);
+    }
+    unsafe {
+        command
+            .pre_exec(|| {
+                match libc::fork() {
+                    -1 => return Err(io::Error::last_os_error()),
+                    0 => (),
+                    _ => libc::_exit(0),
+                }
+
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+
+                Ok(())
+            })
+            .spawn()?
+            .wait()
+            .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod login_argv_tests {
+    use super::login_argv;
+
+    #[test]
+    fn bare_shell_becomes_login_shell() {
+        let argv = login_argv(false, "rapha", "/bin/zsh", &[]);
+        assert_eq!(
+            argv,
+            vec![
+                "-flp",
+                "rapha",
+                "/bin/bash",
+                "--noprofile",
+                "--norc",
+                "-c",
+                r#"exec -l "$0" "$@""#,
+                "/bin/zsh",
+            ]
+        );
+    }
+
+    #[test]
+    fn hushlogin_adds_quiet_flag() {
+        let argv = login_argv(true, "rapha", "/bin/zsh", &[]);
+        assert_eq!(argv[0], "-q");
+        assert_eq!(argv[1], "-flp");
+    }
+
+    #[test]
+    fn args_ride_as_positional_words_and_keep_login() {
+        let args = vec!["-c".to_string(), "echo hello world; sleep 1".to_string()];
+        let argv = login_argv(false, "rapha", "/bin/bash", &args);
+        assert_eq!(
+            argv,
+            vec![
+                "-flp",
+                "rapha",
+                "/bin/bash",
+                "--noprofile",
+                "--norc",
+                "-c",
+                r#"exec -l "$0" "$@""#,
+                "/bin/bash",
+                "-c",
+                "echo hello world; sleep 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_path_needs_no_quoting() {
+        // The program travels as `$0`, never inside the -c string, so
+        // quotes and spaces in the path cannot break the exec.
+        let argv = login_argv(false, "rapha", "/tmp/it's a shell", &[]);
+        assert_eq!(argv.last().unwrap(), "/tmp/it's a shell");
+    }
+}
+
+#[cfg(test)]
+mod termp_tests {
+    use super::*;
+
+    // The pty output-queue watermark is derived from the baud rate on
+    // BSD/XNU; a zero speed clamps it to a ~100-byte floor and caps
+    // drain throughput.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[test]
+    fn create_termp_sets_pty_speed() {
+        let term = create_termp(true);
+        assert_eq!(term.c_ospeed, libc::B230400);
+        assert_eq!(term.c_ispeed, libc::B230400);
+    }
+}

@@ -1,0 +1,116 @@
+# HACKY-DMA-BUF — Vulkan-to-GTK4 Zero-Copy Interop Methodology
+
+Reusable reference implementation and methodology for presenting offscreen **Vulkan** frames inside
+**GTK4 / GSK** without CPU readback — including drivers/GPUs that lack
+`VK_EXT_external_memory_dma_buf` (e.g., legacy NVIDIA drivers) by bridging through **Vulkan
+`OPAQUE_FD` + `GL_EXT_memory_object_fd` + `GL_EXT_semaphore_fd` + `GdkGLTextureBuilder`**, with
+first-class `DMA-BUF` (`GdkDmabufTextureBuilder`) when available and automatic per-frame `Memory`
+(`GdkMemoryTexture`) fallback.
+
+Extracted and generalized from `/home/john/Documents/hax` after closing Phase 1 (`AT-02` /
+`W0`–`W5`) and Phase 2 (`AT-03` live X11 opaque-FD + OpenGL runtime switching).
+
+## 1. The Three-Tier Transport Hierarchy
+
+Negotiate once per surface against the live GPU and consumer GL context, then verify per frame:
+
+1. **`DMA-BUF` (`AT_FRAME_KIND_DMABUF` -> `GdkDmabufTextureBuilder`)**
+   - Used when Vulkan exposes `VK_EXT_external_memory_dma_buf` +
+     `VK_EXT_image_drm_format_modifier` and `vkGetPhysicalDeviceImageFormatProperties2` confirms
+     exportable linear/modifier tiling.
+   - Producer exports plane FDs (`vkGetMemoryFdKHR`), modifier, offsets, and row strides; GTK4
+     imports directly via `GdkDmabufTextureBuilder`.
+2. **`OPAQUE_FD_GL` (`AT_FRAME_KIND_OPAQUE_FD_GL` -> `GdkGLTextureBuilder`)**
+   - Used when DMA-BUF is unavailable, provided Vulkan exposes `VK_KHR_external_memory_fd` +
+     `VK_KHR_external_semaphore_fd` **and** the consumer `GdkGLContext` exposes
+     `GL_EXT_memory_object_fd` + `GL_EXT_semaphore_fd` **and** at least one `GL_DEVICE_UUID_EXT`
+     matches `VkPhysicalDeviceIDProperties.deviceUUID`.
+   - **Producer (Vulkan):** allocates a bounded 3-slot `VkImage` (`VK_IMAGE_TILING_OPTIMAL`,
+     `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`, honoring `dedicated_allocation`), transitions
+     with `VK_QUEUE_FAMILY_EXTERNAL` release/acquire barriers, exports `memory_fd` +
+     `producer_sync_fd` (`OPAQUE_FD`) + optional `consumer_sync_fd` (`OPAQUE_FD`), and tracks
+     slot state (`Free -> VkRecording -> ProducerReady -> Exported -> ConsumerRetiring ->
+     VkReacquired`) with fence-timeout quarantine (`W0-L`).
+   - **Consumer (GTK4 / GL):** makes its `GdkGLContext` current, imports `memory_fd` via
+     `glImportMemoryFdEXT` (honoring `GL_DEDICATED_MEMORY_OBJECT_EXT`), binds immutable storage
+     with `glTexStorageMem2DEXT`, waits on `producer_sync_fd` with `glWaitSemaphoreEXT(...,
+     GL_LAYOUT_GENERAL_EXT)`, creates a `GLsync` with `glFenceSync` + **`glFlush()`**, hands the
+     texture + sync + destroy callback to `GdkGLTextureBuilder`, and in the texture destroy
+     callback signals `consumer_sync_fd` (`glSignalSemaphoreEXT` + `glFlush()`), deletes GL
+     objects, calls `notify_consumer_done`, and releases the lease.
+3. **`Memory` (`AT_FRAME_KIND_MEMORY` -> `GdkMemoryTexture`)**
+   - Per-frame and whole-surface fallback when GL interop is absent, UUIDs mismatch, import fails
+     (`presentation_health == .unhealthy`), or an individual batch exceeds GPU draw budgets (e.g.,
+     color glyphs or `> MAX_GPU_MASKS`).
+
+## 2. Hard-Won Pitfalls Solved in This Repo
+
+Any team reusing this pattern on Linux/GTK4 should keep these verified invariants:
+
+1. **Dispatch through `libepoxy` (`epoxy_gl*` function pointers), never `libGL.so` (`gl*`).**
+   - GTK4 under Wayland or `GDK_DEBUG=opengl` creates an **EGL / OpenGL ES 3.2** context, not a
+     GLX context. Calling `libGL.so.1`'s `glImportMemoryFdEXT` / `glTexStorageMem2DEXT` directly
+     from FFI (Zig/Rust) hits GLX's empty stub dispatcher, silently produces `GL_NO_ERROR`, and
+     renders all-zero `(0,0,0,0)` textures.
+   - `libepoxy.so.0` exposes `epoxy_gl*` as **global function pointers (`D` data symbols)**, not
+     functions (`T`). Declare them as `extern const epoxy_gl*: *const fn (...) callconv(.c) ...`
+     and invoke through the pointer (`probes/` C files get this automatically via `#include
+     <epoxy/gl.h>` macros).
+2. **Use exact `GL_EXT_memory_object` UUID enums (`0x9596` / `0x9597`).**
+   - `GL_NUM_DEVICE_UUIDS_EXT = 0x9596` and `GL_DEVICE_UUID_EXT = 0x9597` (note `0x9590`/`0x9591`
+     are `GL_LAYOUT_*` enums). Always drain stale `glGetError()` before probing UUIDs.
+3. **Call `glFlush()` immediately after `glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)`.**
+   - `GdkGLTextureBuilder` passes `GLsync` to GTK4's GSK render context. Per OpenGL sync rules,
+     a cross-context `GLsync` requires `glFlush()` in the originating context before GSK waits/draws
+     with it.
+4. **Track per-slot render transport truth (`rendered_via_opaque_fd` / `rendered_via_dmabuf`).**
+   - Never export an `OpaqueFdSlotTarget` or `DmabufSlotTarget` simply because it is allocated;
+     if a batch falls back to CPU/memory composition (`gpu_eligible == false`), mark the slot
+     `rendered_via_* = false` so `poll_opaque_fd_frame` returns `AT_UNSUPPORTED` and the caller
+     polls the CPU `Memory` frame instead of displaying an uninitialized `(0,0,0,0)` GPU image.
+5. **Separate backend strictness from transport fallback.**
+   - Pinning `backend = vulkan` strictly (`strict_no_backend_fallback`) should not forbid
+     Vulkan-to-CPU `Memory` fallback unless the caller explicitly demands zero-copy-only
+     (`strict_no_transport_fallback`).
+6. **Never leak `GdkGLContext` currency on error paths.**
+   - Always `defer` clearing the current GL context when `make_current` succeeds, and release
+     duplicated FDs on every error branch.
+
+## 3. Repository Contents
+
+- `renderer/` (`desktop/renderer/`): Rust `arxant-renderer` offscreen Vulkan crate (`ash` + C ABI
+  `include/arxant_renderer.h` + Zig mirror `arxant_renderer.zig`), including:
+  - `src/{abi,lib,surface,vulkan}.rs`, `src/shaders/`
+  - `tests/gtk_x11_handoff.c` (`B09`–`B13` multi-frame, coalescing, resize, multi-surface,
+    fallback), `tests/test_c_abi.c`, and 49 Rust unit/ABI/resource/thread/Vulkan tests
+- `vendor/rio/` (`desktop/vendor/rio/`): Pinned Rio/Sugarloaf workspace referenced by
+  `renderer/Cargo.toml` (`../vendor/rio/sugarloaf`) so `renderer/` builds offline standalone.
+- `ghostty-bridge/`:
+  - `patches/`: `0001-arxant-renderer.patch`, `0002-arxant-host-control.patch`, `PATCHSET.json`,
+    and `README.md`
+  - `changed-zig-sources/`: Materialized Ghostty Zig renderer & GTK consumer sources
+    (`Arxant.zig`, `arxant/*`, `renderer.zig`, `generic.zig`, `image.zig`, `cell.zig`,
+    `Overlay.zig`, `Dmabuf.zig`, `render_surface.zig`, `surface.zig`, `application.zig`,
+    `SharedDeps.zig`, etc.)
+  - `scripts/`: `test_terminal_handoff.sh`, `build_terminal.sh`, `stage_ghostty.py`
+  - `tests/`: `test_ghostty_patch.py`, `test_build_terminal.py`
+- `probes/`: Standalone minimal C prototypes and hardware dumps:
+  - `at02-nvidia-opaque-gl.c` — minimal GTX 750 `OPAQUE_FD` + `GL_EXT_memory_object_fd` +
+    `GL_EXT_semaphore_fd` -> `GdkGLTextureBuilder` reproducer
+  - `at02-llvmpipe-dmabuf-probe.c` — `DMA_BUF` -> `GdkDmabufTextureBuilder` probe
+  - `at02-gdk-gl-interop-cap.c` & `at02-gtk-dmabuf-formats.c` — GDK capability/format probes
+  - `arxant-at02-wait-x11-content.c`, `arxant-at02-gtx750-vulkaninfo.txt`, and
+    `ds-888c65e2-db12-46b0-9914-5e3973e4fca4.json`
+- `docs/`: `ARXANT_TERMINAL_LINUX_SPEC.md`, `terminal-gpu-interop-bridge-plan.md`, and related
+  `terminal-*.md` architecture/baseline docs.
+
+## 4. Quick Verification
+
+```sh
+# Rust crate unit/ABI/Vulkan suite (offline)
+cargo test --offline --manifest-path renderer/Cargo.toml --target-dir /tmp/hacky-dmabuf-target --jobs 30
+
+# Minimal standalone C probe (X11/Wayland)
+cc -std=c11 -Wall -Wextra -Werror probes/at02-nvidia-opaque-gl.c \
+  $(pkg-config --cflags --libs gtk4 epoxy vulkan) -o /tmp/at02-nvidia-opaque-gl
+```

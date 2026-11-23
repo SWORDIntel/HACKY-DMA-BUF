@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "base_commit": "83fb95624b0439ee660c2679b43b38c8b63769cd",
+  "patches": [
+    {
+      "path": "0001-arxant-renderer.patch",
+      "sha256": "7803b72cc0484f6ef797a5cc9bdfb1b87b03c77e1cf1370b693f6d1ce11183d7"
+    },
+    {
+      "path": "0002-arxant-host-control.patch",
+      "sha256": "9c509564690cea6f9ddfd13a54232d90d0037a6b6e51a0fc9a1da7c3917c5b30"
+    }
+  ],
+  "scope": "src/**/*.zig (changed Zig source only; build.zig verified unchanged)",
+  "exclusions": [
+    ".zig-cache/**",
+    "zig-cache/**",
+    "zig-pkg/**",
+    "generated build outputs",
+    "unrelated vendor files outside the captured changed-source list"
+  ],
+  "changed_sources": [
+    {
+      "path": "src/apprt/gtk/arxant_host.zig",
+      "base_sha256": null,
+      "sha256": "5dd6bc2e47951912b4c3548929553da84b7958689efc56997ddeafc57105d39f"
+    },
+    {
+      "path": "src/apprt/gtk/class/application.zig",
+      "base_sha256": "41548141e957c021685a7173a07faf9df14c8eec55243af268a7680cc0e01a3c",
+      "sha256": "c535f60da9e430990185dacb78e8c34e82575f5b87e76432a037fab3b5756dd2"
+    },
+    {
+      "path": "src/apprt/gtk/class/render_surface.zig",
+      "base_sha256": "db69b12b4db444743ff67fb629a18eb60ed2dad76fb6f64c76c3c39c9dac7b2e",
+      "sha256": "e191c87f5fef58659c0b337bc1a68bd0f04633765c6f4b14a44c5e386b339124"
+    },
+    {
+      "path": "src/apprt/gtk/class/surface.zig",
+      "base_sha256": "e720716fd20d92fa753d29788aa3c0c0490d9d57095b2afcf9255e218c72751e",
+      "sha256": "5600815c91f88805de5c2753ad195f497820809a37eedb6888f6931899c93634"
+    },
+    {
+      "path": "src/build/Config.zig",
+      "base_sha256": "da8b93dfcdd5cd4e362271f916cda2cb3b1c2658eb441b6bb0832177b440e913",
+      "sha256": "d33904a3c92dad22d88448e7beea2950c25fc617529a0ad78af840e4b8841d38"
+    },
+    {
+      "path": "src/build/SharedDeps.zig",
+      "base_sha256": "946d6d8762629e26fe42b832cf10e329644fe0b6bc41cd9d3f30577692a24488",
+      "sha256": "9c20fee572b53f38275750921c4156d5813b2e1ed7216f727ae739a3909a97e1"
+    },
+    {
+      "path": "src/renderer/Arxant.zig",
+      "base_sha256": null,
+      "sha256": "a653204767f186e9e047e64fd014883e698d6e82b392f57382d286c60ab15073"
+    },
+    {
+      "path": "src/renderer/Overlay.zig",
+      "base_sha256": "8b4fd865afd5202d8e519e91c29d62e0d9af6d94b2f77be6c1c73c3d6437bf84",
+      "sha256": "a15fae6c27b7919456d89d79246c8c169b7e1277991fddbb1f27cc62c70744f7"
+    },
+    {
+      "path": "src/renderer/Thread.zig",
+      "base_sha256": "8f6e43a2a89e17078348a7c30d6057859ec1a7459859e7cc5c44b14baadbf32a",
+      "sha256": "dc7c4e8cc701b70df9c6e19f0fd863259453c5e2a3147b0b328ca86867e377fc"
+    },
+    {
+      "path": "src/renderer/arxant/Device.zig",
+      "base_sha256": null,
+      "sha256": "ebe63b5cb28cdfd804ddc561fe1f70f8327c30c9ea55b3ebaee69e8e7ce64d1d"
+    },
+    {
+      "path": "src/renderer/arxant/Frame.zig",
+      "base_sha256": null,
+      "sha256": "8c1ba4c0b3960b1ebdf2f530d700537697f033b3d602c9d63968eb16dae60d20"
+    },
+    {
+      "path": "src/renderer/arxant/Pipeline.zig",
+      "base_sha256": null,
+      "sha256": "33ae315428fa4a32799754de32cb70ab4f195ba524eaec162b38228433f84d7b"
+    },
+    {
+      "path": "src/renderer/arxant/RenderPass.zig",
+      "base_sha256": null,
+      "sha256": "cba0c140b550ce79f15299da212009baf9d954459fb81cbda4308e9bdf7e2565"
+    },
+    {
+      "path": "src/renderer/arxant/Sampler.zig",
+      "base_sha256": null,
+      "sha256": "bff0f4398887bc33920dc3101c2d80fed31204da8bfa76520b1e9769f3bd1fcb"
+    },
+    {
+      "path": "src/renderer/arxant/Target.zig",
+      "base_sha256": null,
+      "sha256": "e9808542339c635dfda9145c0f0004fc7954646760145debd4de7ad2246428c0"
+    },
+    {
+      "path": "src/renderer/arxant/Texture.zig",
+      "base_sha256": null,
+      "sha256": "b20d602517d6673f48f515b9e5baf4942eca5de593f1962b0f79532dac78339f"
+    },
+    {
+      "path": "src/renderer/arxant/buffer.zig",
+      "base_sha256": null,
+      "sha256": "c47c95db8228f787ece4151e7312ced57a718a3a42603b4eb42145ac279564b2"
+    },
+    {
+      "path": "src/renderer/arxant/shaders.zig",
+      "base_sha256": null,
+      "sha256": "ed807eca789ac79ff589f68eb45d143ff1dd1a9182c01735da5acd2f89442715"
+    },
+    {
+      "path": "src/renderer/backend.zig",
+      "base_sha256": "662e1dc3653e23ca682f1a9fced01e15f7646cb1135b34e4da950e47b9ed897d",
+      "sha256": "66cb2b89776dc0334b3bf9587553b937ca25012b833c6151b50328d08f0a5f99"
+    },
+    {
+      "path": "src/renderer/cell.zig",
+      "base_sha256": "86835a9aebebf969547c4efac3fdb4cbde7c9a6e527c2384b20944685344b3ff",
+      "sha256": "2aaac8dc89178a85028f5d25c481c5321ed14604ad69de90256bba0b5e7da233"
+    },
+    {
+      "path": "src/renderer/generic.zig",
+      "base_sha256": "07796ed3c5852e834442d64b1b2f79d35868b469b81c69f82bd390dad3896b1e",
+      "sha256": "beb4968b23e2cc48254a33c925949d9f1e864a7ab64579cd046debf88c04f55c"
+    },
+    {
+      "path": "src/renderer/image.zig",
+      "base_sha256": "3111ebf4db15149ec4744901fdcf838cc3ca6fc15c9d58baf648904348f0bb05",
+      "sha256": "815a640408890d9e6fc4686de1b91e0e25de6b336ba72f5a8de12617daa27a99"
+    },
+    {
+      "path": "src/renderer.zig",
+      "base_sha256": "e28c74524f65af35c3a3fd6fc2562a54167eb4563eb11cb4caf5496b4cf7ca49",
+      "sha256": "b866d1d881d982f0987fef267da730c63a3c60c5664620340acca7b1df2ca3bc"
+    }
+  ]
+}
