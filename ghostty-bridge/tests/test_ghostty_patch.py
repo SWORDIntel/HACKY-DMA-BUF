@@ -89,6 +89,65 @@ def test_arxant_rust_handles_are_worker_owned(tmp_path):
     assert "try self.renderer.threadEnter(self.surface);\n    defer self.renderer.threadExit();" in thread
 
 
+def test_arxant_renderer_handles_stay_on_worker_thread(tmp_path):
+    """Rust binds renderer/surface handles to their creating thread.
+
+    Creating a surface before the renderer worker starts makes every later
+    `at_surface_resize`/submit fail with AT_INVALID_ARGUMENT, so the handle
+    lifecycle must live entirely inside threadEnter/threadExit, and the GTK
+    thread may only touch consumer-safe frame calls.
+    """
+    tree = VENDOR if VENDOR.is_dir() else tmp_path / "pristine"
+    if not VENDOR.is_dir():
+        replay(tree)
+    api = (tree / "src/renderer/Arxant.zig").read_text()
+    gtk = (tree / "src/apprt/gtk/class/render_surface.zig").read_text()
+    renderer = (tree / "src/renderer.zig").read_text()
+
+    # Only the thread callbacks may create/mutate/destroy the Rust handles.
+    handle_calls = (
+        "at_renderer_create(",
+        "at_renderer_destroy(",
+        "at_surface_create(",
+        "at_surface_destroy(",
+    )
+    enter = api.split("pub fn threadEnter", 1)[1].split("pub fn threadExit", 1)[0]
+    exit_ = api.split("pub fn threadExit", 1)[1].split("pub fn deinit", 1)[0]
+    for call in handle_calls:
+        assert api.count(call) == enter.count(call) + exit_.count(call), (
+            f"{call} must only appear inside threadEnter/threadExit"
+        )
+
+    # Renderer and its route policy precede surface creation on the way up.
+    assert enter.index("at_renderer_create(") < enter.index("self.device.configure(")
+    assert enter.index("self.device.configure(") < enter.index("at_surface_create(")
+    # ... and surface precedes renderer on the way down.
+    assert exit_.index("at_surface_destroy(") < exit_.index("at_renderer_destroy(")
+
+    # The route policy is applied only through Device.configure, which the
+    # worker calls after creating the renderer and before the surface exists.
+    device = (tree / "src/renderer/arxant/Device.zig").read_text()
+    assert "at_renderer_set_route_policy(" in device
+    assert api.count("self.device.configure(") == 1
+    assert api.count("at_renderer_set_route_policy(") == 0
+
+    # The GTK snapshot path runs on the main thread: it may take frames and
+    # report consumer completion, but never mutate a renderer/surface handle.
+    for call in (*handle_calls, "at_renderer_set_route_policy("):
+        assert call not in gtk
+    assert "core.renderer.takeFrame()" in gtk
+    assert "core.reportPresentationHealth(.unhealthy)" in gtk
+
+    # Health changes are marshalled to the worker instead of applied inline.
+    thread_src = (tree / "src/renderer/Thread.zig").read_text()
+    assert ".presentation_health => |v| self.renderer.setPresentationHealth(v)" in thread_src
+
+    # The runtime probe is a throwaway handle created and destroyed on the
+    # caller's thread, never leaked into the real device.
+    probe = renderer.split("fn probeVulkanAvailable", 1)[1].split("};\n\nconst RuntimeRenderer", 1)[0]
+    assert probe.index("at_renderer_create(") < probe.index("defer arxant_abi.at_renderer_destroy(")
+
+
 def test_arxant_dmabuf_lease_reaches_gdk_destroy(tmp_path):
     tree = VENDOR if VENDOR.is_dir() else tmp_path / "pristine"
     if not VENDOR.is_dir():

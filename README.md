@@ -75,6 +75,22 @@ Any team reusing this pattern on Linux/GTK4 should keep these verified invariant
 6. **Never leak `GdkGLContext` currency on error paths.**
    - Always `defer` clearing the current GL context when `make_current` succeeds, and release
      duplicated FDs on every error branch.
+7. **Create renderer/surface handles on the render worker, not the UI thread.**
+   - The Rust ABI binds `at_renderer`/`at_surface` handles to the thread that created them
+     (`creator_thread: ThreadId` in `renderer/src/lib.rs`); wrong-thread calls return
+     `AT_INVALID_ARGUMENT` and leave the handle untouched. A surface created before the renderer
+     worker starts therefore rejects every later `at_surface_resize`/submit, which surfaces as a
+     terminal that opens but never paints.
+   - Keep the whole lifecycle inside the worker callbacks: `threadEnter` does
+     `at_renderer_create` → route policy/capability negotiation → `at_surface_create`, and
+     `threadExit` does `at_surface_destroy` → `at_renderer_destroy` in that exact order.
+     CPU-side state (`deinit`) must not destroy handles.
+   - The UI thread may only use consumer-safe calls: `takeFrame()`, `notify_consumer_done`, and
+     `at_frame_release`. Marshal state changes (e.g. presentation-health downgrades) through the
+     worker message queue instead of calling handle mutators inline.
+   - A **runtime capability probe must be a throwaway handle** created and destroyed on the
+     caller's own thread (`defer at_renderer_destroy`), never stored into the real device — that
+     keeps the probe legal from the UI thread without violating handle ownership.
 
 ## 3. Repository Contents
 
