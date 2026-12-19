@@ -28,12 +28,24 @@ pub struct Renderer {
     pub preferred_device: Option<String>,
     pub resources: Arc<RwLock<ResourceStore>>,
     pub route_policy: AtRoutePolicy,
+    pub shared_route_policy: Arc<RwLock<AtRoutePolicy>>,
     pub accounting: Arc<RendererAccounting>,
     vulkan_context: Option<Arc<VulkanContext>>,
     vulkan_probed: bool,
 }
 
 impl Renderer {
+    fn effective_route_policy(&self) -> AtRoutePolicy {
+        let mut policy = self.route_policy;
+        if (self.flags & AT_RENDERER_FLAG_NO_BACKEND_FALLBACK) != 0 {
+            policy.strict_no_backend_fallback = 1;
+        }
+        if (self.flags & AT_RENDERER_FLAG_NO_TRANSPORT_FALLBACK) != 0 {
+            policy.strict_no_transport_fallback = 1;
+        }
+        policy
+    }
+
     fn ensure_vulkan_context(&mut self) -> Option<Arc<VulkanContext>> {
         if !self.vulkan_probed {
             self.vulkan_probed = true;
@@ -48,9 +60,10 @@ impl Renderer {
         &mut self,
         gl_probe: Option<&AtGlContextProbe>,
     ) -> AtRendererCapabilities {
+        let policy = self.effective_route_policy();
         match self.ensure_vulkan_context() {
-            Some(ctx) => ctx.probe_capabilities(&self.route_policy, gl_probe),
-            None => probe_capabilities_without_vulkan(&self.route_policy, gl_probe),
+            Some(ctx) => ctx.probe_capabilities(&policy, gl_probe),
+            None => probe_capabilities_without_vulkan(&policy, gl_probe),
         }
     }
 
@@ -172,12 +185,14 @@ pub unsafe extern "C" fn at_renderer_create(
             None
         };
 
+        let default_policy = AtRoutePolicy::default();
         let renderer = Box::new(Renderer {
             creator_thread: thread::current().id(),
             flags: desc.flags,
             preferred_device,
             resources: Arc::new(RwLock::new(ResourceStore::default())),
-            route_policy: AtRoutePolicy::default(),
+            route_policy: default_policy,
+            shared_route_policy: Arc::new(RwLock::new(default_policy)),
             accounting: Arc::new(RendererAccounting::default()),
             vulkan_context: None,
             vulkan_probed: false,
@@ -208,6 +223,11 @@ pub unsafe extern "C" fn at_renderer_set_route_policy(
             return err;
         }
         renderer.route_policy = *policy;
+        let effective = renderer.effective_route_policy();
+        *renderer
+            .shared_route_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = effective;
         AtResult::Success
     });
 
@@ -286,38 +306,39 @@ pub unsafe extern "C" fn at_surface_create(
             return AtResult::InvalidArgument;
         }
 
-        let policy_forces_opengl = renderer.route_policy.mode == AtRouteMode::OpenGl as u32
-            || renderer.route_policy.content_backend == AtContentBackend::OpenGl as u32;
+        let policy = renderer.effective_route_policy();
+        let policy_forces_opengl = policy.mode == AtRouteMode::OpenGl as u32
+            || policy.content_backend == AtContentBackend::OpenGl as u32;
         let require_vulkan = (renderer.flags & AT_RENDERER_REQUIRE_VULKAN != 0)
-            || (renderer.route_policy.strict_no_backend_fallback != 0
-                && (renderer.route_policy.mode == AtRouteMode::Vulkan as u32
-                    || renderer.route_policy.content_backend == AtContentBackend::Vulkan as u32));
+            || (policy.strict_no_backend_fallback != 0
+                && (policy.mode == AtRouteMode::Vulkan as u32
+                    || policy.content_backend == AtContentBackend::Vulkan as u32));
         if policy_forces_opengl && require_vulkan {
             return AtResult::Unsupported;
         }
 
         let policy_disallows_vulkan_transport = policy_forces_opengl
-            || renderer.route_policy.preferred_transport == AtTransportKind::Memory as u32
-            || renderer.route_policy.gtk_renderer == AtGtkRendererKind::Cairo as u32;
+            || policy.preferred_transport == AtTransportKind::Memory as u32
+            || policy.gtk_renderer == AtGtkRendererKind::Cairo as u32;
         let policy_disallows_opaque = policy_disallows_vulkan_transport
-            || renderer.route_policy.preferred_transport == AtTransportKind::Dmabuf as u32;
+            || policy.preferred_transport == AtTransportKind::Dmabuf as u32;
         let wants_opaque_fd = !policy_disallows_opaque
             && ((desc.flags & AT_SURFACE_FLAG_OPAQUE_FD_GL) != 0
                 || (renderer.flags & AT_RENDERER_FLAG_ENABLE_OPAQUE_FD_GL) != 0
-                || renderer.route_policy.preferred_transport == AtTransportKind::OpaqueFdGl as u32);
-        let require_opaque_fd = renderer.route_policy.strict_no_transport_fallback != 0
+                || policy.preferred_transport == AtTransportKind::OpaqueFdGl as u32);
+        let require_opaque_fd = policy.strict_no_transport_fallback != 0
             && ((desc.flags & AT_SURFACE_FLAG_OPAQUE_FD_GL) != 0
-                || renderer.route_policy.preferred_transport == AtTransportKind::OpaqueFdGl as u32);
+                || policy.preferred_transport == AtTransportKind::OpaqueFdGl as u32);
         if require_opaque_fd && policy_disallows_opaque {
             return AtResult::Unsupported;
         }
 
         // DMA-BUF is preferred over opaque-FD; both are Vulkan transports.
         let wants_dmabuf = !policy_disallows_vulkan_transport
-            && (renderer.route_policy.preferred_transport == AtTransportKind::Auto as u32
-                || renderer.route_policy.preferred_transport == AtTransportKind::Dmabuf as u32);
-        let require_dmabuf = renderer.route_policy.strict_no_transport_fallback != 0
-            && renderer.route_policy.preferred_transport == AtTransportKind::Dmabuf as u32;
+            && (policy.preferred_transport == AtTransportKind::Auto as u32
+                || policy.preferred_transport == AtTransportKind::Dmabuf as u32);
+        let require_dmabuf = policy.strict_no_transport_fallback != 0
+            && policy.preferred_transport == AtTransportKind::Dmabuf as u32;
 
         let vulkan_context = if policy_forces_opengl {
             None
@@ -325,7 +346,7 @@ pub unsafe extern "C" fn at_surface_create(
             renderer.ensure_vulkan_context()
         };
 
-        let surface = match Surface::new_for_renderer(
+        let mut surface = match Surface::new_for_renderer(
             desc,
             vulkan_context,
             require_vulkan,
@@ -333,14 +354,19 @@ pub unsafe extern "C" fn at_surface_create(
             require_opaque_fd,
             wants_dmabuf,
             require_dmabuf,
-            renderer.route_policy.strict_no_backend_fallback != 0,
-            renderer.route_policy.strict_no_transport_fallback != 0,
+            policy.strict_no_backend_fallback != 0,
+            policy.strict_no_transport_fallback != 0,
             Arc::clone(&renderer.resources),
             Arc::clone(&renderer.accounting),
         ) {
             Ok(s) => s,
             Err(err) => return err,
         };
+        *renderer
+            .shared_route_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        surface.attach_shared_route_policy(Arc::clone(&renderer.shared_route_policy));
 
         *out_surface = Box::into_raw(Box::new(AtSurface {
             creator_thread: thread::current().id(),
@@ -655,6 +681,7 @@ pub unsafe extern "C" fn at_surface_poll_frame(
         }
         let out_frame = &mut *out_frame;
         let surface = &mut *surface;
+        surface.surface.sync_route_policy();
 
         let dmabuf_lease = if surface.surface.use_dmabuf {
             match surface.surface.poll_dmabuf_frame() {
@@ -782,6 +809,7 @@ pub unsafe extern "C" fn at_surface_poll_opaque_fd_frame(
         }
         let out_frame = &mut *out_frame;
         let surface = &mut *surface;
+        surface.surface.sync_route_policy();
 
         let mut lease = match surface.surface.poll_opaque_fd_frame() {
             Ok(lease) => lease,

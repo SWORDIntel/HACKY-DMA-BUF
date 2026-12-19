@@ -2797,6 +2797,7 @@ pub fn keyCallback(
 
     // Apply key remappings to transform modifiers before any processing.
     // This allows users to remap modifier keys at the app level.
+    self.renderer.markInputTimestamp();
     var event = event_orig;
     if (self.config.key_remaps.isRemapped(event_orig.mods)) {
         event.mods = self.config.key_remaps.apply(event_orig.mods);

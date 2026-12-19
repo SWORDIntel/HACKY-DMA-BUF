@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "lavapipe-terminal-benchmark-20261218",
+  "date": "2026-12-18",
+  "gpu": "CPU Vulkan (llvmpipe, LLVM 19.1.7, 256 bits)",
+  "driver": "Mesa Lavapipe on Linux 7.0.14-33-pve",
+  "session": "x11",
+  "compositor": "unknown",
+  "consumer": "GTK 4.18.6",
+  "transport": "dmabuf",
+  "scope": "terminal-launch",
+  "outcome": "pass",
+  "evidence": [
+    "docs/compatibility/2026-12-18-post-reboot-handoff.md (benchmark section; merged report retained at ~/.local/state/hax/artifacts/bench-hacky-vs-gl-20261218/merged_benchmark_report.json)"
+  ],
+  "notes": "Full arxant-terminal app launched with ARXANT_TERMINAL_RENDERER=vulkan on Lavapipe + Mesa EGL (opaque-FD correctly rejected, DMA-BUF negotiated via the opaque-FD->DMA-BUF fall-forward). All three benchmark workloads pass with copied_bytes=0: large_output p95 input-to-frame 3.23ms / frame age 3.27ms; resize p95 53.62ms / 11.07ms; detach_reattach clean teardown. Same-display GTX 750 OpenGL baseline: large_output 10.60ms / 6.68ms with 763,776,000 copied bytes; resize 18.28ms / 10.39ms with 811,909,280 copied bytes; its detach_reattach teardown exceeded 30s. CPU cost is the trade-off (189%/165% vs 33%/45%), so the ARXANT AT-06 gate holds recommended_default=opengl. This is CPU-Vulkan producer evidence; it does not qualify physical-GPU export, scanout or the OpenGL baseline's own transport."
+}

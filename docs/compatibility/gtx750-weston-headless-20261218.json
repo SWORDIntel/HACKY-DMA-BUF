@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "gtx750-weston-headless-20261218",
+  "date": "2026-12-18",
+  "gpu": "NVIDIA GeForce GTX 750",
+  "driver": "NVIDIA 550.163.01 on Linux 7.0.14-33-pve",
+  "session": "wayland",
+  "compositor": "weston 14.0.2 headless backend",
+  "consumer": "GTK 4.18.6",
+  "transport": "memory",
+  "scope": "gtk-handoff",
+  "outcome": "pass",
+  "evidence": [
+    "docs/compatibility/2026-12-18-post-reboot-handoff.md (3/3 runs: GTK handoff passed via negotiated memory transport with NVIDIA host composition; DMA-BUF and opaque-FD cleanly skipped)"
+  ],
+  "notes": "NVIDIA EGL consumer under GDK_BACKEND=wayland: the negotiated route is memory (GL_EXT_semaphore_fd absent in the headless EGL context; W4 probe ext mem=1 sem=0 uuids=1 opaque_fd=0), so the memory-only NVIDIA demotion composes on the host. The previously documented headless-weston teardown crash on the NVIDIA stack did not reproduce with the current harness/renderer across three runs. Not evidence for NVIDIA zero-copy on Wayland."
+}

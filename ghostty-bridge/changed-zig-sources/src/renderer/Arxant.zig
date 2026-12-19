@@ -526,6 +526,12 @@ pub inline fn beginFrameWithSubmitted(
 /// and submit it to the surface. Returns `true` if submitted, `false` if the
 /// surface buffer pool is full (`AT_NOT_READY`).
 pub fn submitFrame(self: *Arxant, r: *Renderer, target: *Target) !bool {
+    // Downgrade before submitting so an unhealthy presentation signal from GTK
+    // does not enqueue one more GPU-only frame that present() would evict.
+    if (r.presentationHealth() == .unhealthy) {
+        self.downgradeToMemory();
+    }
+
     const screen_w = r.size.screen.width;
     const screen_h = r.size.screen.height;
     if (screen_w != self.last_extent_width or screen_h != self.last_extent_height) {

@@ -73,6 +73,28 @@ clang -std=c11 -Wall -Wextra -Werror -I renderer/include \
 DISPLAY="${DISPLAY:?X11 display required}" sh ghostty-bridge/scripts/test_terminal_handoff.sh
 ```
 
+## ARXANT interop updates
+
+- **Vulkan producer (ARXANT `d7d9a8b2`):** enumerate exportable single-plane DRM
+  modifiers with the Vulkan format query; use DRM modifier tiling and a
+  dedicated memory allocation. Export the actual modifier and memory-plane
+  layout. Use DRM `AB24` for RGBA bytes and `AR24` for BGRA bytes.
+- **GTK harness:** explicitly request memory for memory-only cases and reserve
+  a full image buffer for `gdk_texture_download`. The strict DMA-BUF case
+  requires real export, then tests exact pixels if GDK advertises the exported
+  fourcc/modifier. A missing producer modifier or consumer tuple is a skip,
+  not a passing GTK import; failure after a matching tuple fails the test.
+- **Ghostty bridge:** the [transport-pin patch](../ghostty-bridge/patches/README.md#patch-composition)
+  is ARXANT's `0008-pin-negotiated-transport.patch`, replayed after the two
+  existing standalone patches. The producer uses the negotiated transport
+  before creating the surface; the Ghostty base is unchanged.
+
+The [pre-reboot record](../docs/compatibility/2026-12-11-pre-reboot-driver-baseline.md)
+records opaque-FD GL on the GTX 750 and a DMA-BUF import with the Lavapipe CPU
+Vulkan producer. Native hardware DMA-BUF still needs a producer and GDK importer
+that support a shared format/modifier. The test checks one exported tuple, not
+full producer/consumer modifier negotiation.
+
 ## Transport and proof boundary
 
 `renderer/src/vulkan.rs` and `renderer/src/surface.rs` implement conditional

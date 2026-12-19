@@ -15,9 +15,9 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / "desktop/patches/ghostty/0001-arxant-renderer.patch"
-MANIFEST = ROOT / "desktop/patches/ghostty/PATCHSET.json"
-LOCK = ROOT / "desktop/upstream.lock.json"
+PATCH = ROOT / "patches/0001-arxant-renderer.patch"
+MANIFEST = ROOT / "patches/PATCHSET.json"
+LOCK = ROOT / "upstream.lock.json"
 
 
 DISALLOWED_CHANGED_PATH_TOKENS = (
@@ -201,8 +201,9 @@ def stage(*, objects, build_dir, output, patch=PATCH, manifest=MANIFEST, lock=LO
         raise ValueError("output must be beneath BUILD_DIR")
     if not output.resolve().is_relative_to(build_dir.resolve()):
         raise ValueError("output resolves outside BUILD_DIR")
-    if output.resolve().is_relative_to((ROOT / "desktop/vendor").resolve()):
-        raise ValueError("output must not be in desktop/vendor")
+    for source in (ROOT.parent / "vendor", ROOT / "changed-zig-sources"):
+        if output.resolve().is_relative_to(source.resolve()):
+            raise ValueError(f"output must not be inside {source.name}")
     if output.exists() or output.is_symlink():
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), output)
     output.parent.mkdir(parents=True, exist_ok=True)

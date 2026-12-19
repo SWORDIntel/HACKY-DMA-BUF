@@ -7,6 +7,19 @@ use arxant_renderer::*;
 use std::ffi::CString;
 use std::ptr;
 
+fn select_memory_transport(renderer: *mut AtRenderer) {
+    unsafe {
+        let policy = AtRoutePolicy {
+            preferred_transport: AtTransportKind::Memory as u32,
+            ..AtRoutePolicy::default()
+        };
+        assert_eq!(
+            at_renderer_set_route_policy(renderer, &policy),
+            AtResult::Success
+        );
+    }
+}
+
 #[test]
 fn test_abi_version() {
     assert_eq!(at_renderer_abi_version(), 1);
@@ -104,6 +117,7 @@ fn test_oversize_damage_preserves_one_buffer_frame_and_sequence() {
         };
         let mut renderer = ptr::null_mut();
         assert_eq!(at_renderer_create(&renderer_desc, &mut renderer), AtResult::Success);
+        select_memory_transport(renderer);
         let surface_desc = AtSurfaceDesc {
             abi_version: AT_RENDERER_ABI_VERSION,
             struct_size: std::mem::size_of::<AtSurfaceDesc>() as u32,
@@ -202,6 +216,7 @@ fn test_surface_lifecycle_and_bounded_pool() {
         };
         let mut renderer: *mut AtRenderer = ptr::null_mut();
         assert_eq!(at_renderer_create(&desc_ren, &mut renderer), AtResult::Success);
+        select_memory_transport(renderer);
 
         let mut surface: *mut AtSurface = ptr::null_mut();
 
@@ -333,6 +348,7 @@ fn test_frame_lease_survives_resize_and_surface_destroy() {
             at_renderer_create(&renderer_desc, &mut renderer),
             AtResult::Success
         );
+        select_memory_transport(renderer);
 
         let surface_desc = AtSurfaceDesc {
             abi_version: AT_RENDERER_ABI_VERSION,
@@ -422,6 +438,7 @@ fn test_old_frame_release_does_not_unlock_resized_buffer() {
             at_renderer_create(&renderer_desc, &mut renderer),
             AtResult::Success
         );
+        select_memory_transport(renderer);
 
         let surface_desc = AtSurfaceDesc {
             abi_version: AT_RENDERER_ABI_VERSION,
@@ -753,6 +770,7 @@ fn test_required_vulkan_single_mask_submit_and_partial_background_fallback() {
             at_renderer_create(&renderer_desc, &mut renderer),
             AtResult::Success
         );
+        select_memory_transport(renderer);
         let surface_desc = AtSurfaceDesc {
             abi_version: AT_RENDERER_ABI_VERSION,
             struct_size: std::mem::size_of::<AtSurfaceDesc>() as u32,
@@ -1258,6 +1276,7 @@ fn test_monochrome_glyph_tint_clipping_and_retire() {
         };
         let mut renderer: *mut AtRenderer = ptr::null_mut();
         assert_eq!(at_renderer_create(&desc_ren, &mut renderer), AtResult::Success);
+        select_memory_transport(renderer);
 
         let surf_desc = AtSurfaceDesc {
             abi_version: AT_RENDERER_ABI_VERSION,
@@ -1391,6 +1410,7 @@ fn test_color_rgba8_glyph_and_renderer_destroyed_before_surface() {
         };
         let mut renderer: *mut AtRenderer = ptr::null_mut();
         assert_eq!(at_renderer_create(&desc_ren, &mut renderer), AtResult::Success);
+        select_memory_transport(renderer);
 
         let surf_desc = AtSurfaceDesc {
             abi_version: AT_RENDERER_ABI_VERSION,
@@ -1493,6 +1513,7 @@ fn test_layered_kitty_images_scaling_and_bgra8_swizzle() {
         };
         let mut renderer: *mut AtRenderer = ptr::null_mut();
         assert_eq!(at_renderer_create(&desc_ren, &mut renderer), AtResult::Success);
+        select_memory_transport(renderer);
 
         let surf_desc = AtSurfaceDesc {
             abi_version: AT_RENDERER_ABI_VERSION,
@@ -1770,6 +1791,7 @@ fn test_rejected_surface_resize_preserves_lease_ready_frame_and_generation() {
             at_renderer_create(&renderer_desc, &mut renderer),
             AtResult::Success
         );
+        select_memory_transport(renderer);
         let surface_desc = AtSurfaceDesc {
             abi_version: AT_RENDERER_ABI_VERSION,
             struct_size: std::mem::size_of::<AtSurfaceDesc>() as u32,

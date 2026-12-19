@@ -1,0 +1,143 @@
+diff --git a/src/Surface.zig b/src/Surface.zig
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -2972,6 +2972,7 @@ pub fn keyCallback(
+ 
+     // Apply key remappings to transform modifiers before any processing.
+     // This allows users to remap modifier keys at the app level.
++    self.renderer.markInputTimestamp();
+     var event = event_orig;
+     if (self.config.key_remaps.isRemapped(event_orig.mods)) {
+         event.mods = self.config.key_remaps.apply(event_orig.mods);
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -15,6 +15,11 @@ const ExportedFrame = rendererpkg.Renderer.ExportedFrame;
+ 
+ const log = std.log.scoped(.gtk_render_surface);
+ 
++fn telemetryEnabled() bool {
++    const val = std.c.getenv("ARXANT_TERMINAL_TELEMETRY") orelse return false;
++    return std.mem.eql(u8, std.mem.span(val), "1");
++}
++
+ /// OpenGL entry points for the opaque-FD interop path. The GTK build links
+ /// libepoxy, which provides the GL dispatch that the GDK GL context resolves,
+ /// so these are declared directly instead of through a binding layer.
+@@ -418,6 +423,10 @@ pub const RenderSurface = extern struct {
+         // currently displaying.
+         if (priv.core_surface) |core| {
+             if (core.renderer.takeFrame()) |frame| {
++                const copied_bytes: usize = switch (frame.frame) {
++                    .memory => |m| m.pixels.len,
++                    .dmabuf, .opaque_fd_gl => 0,
++                };
+                 self.rebuildTexture(frame) catch |err| switch (err) {
+                     // GTK can't import our DMABUFs, e.g. due to an
+                     // incompatible format modifier on multi-GPU setups.
+@@ -433,6 +442,24 @@ pub const RenderSurface = extern struct {
+ 
+                     else => log.warn("error building texture from frame err={}", .{err}),
+                 };
++                if (telemetryEnabled()) {
++                    const now_ns: i64 = @intCast(std.Io.Timestamp.now(global.io(), .awake).nanoseconds);
++                    const produced_ns = core.renderer.takeFrameProducedNs();
++                    const input_ns = core.renderer.consumeInputTimestamp();
++                    const age_ms: f64 = if (produced_ns > 0 and now_ns >= produced_ns)
++                        @as(f64, @floatFromInt(now_ns - produced_ns)) / 1_000_000.0
++                    else
++                        0.0;
++                    const itf_ms: f64 = if (input_ns > 0 and now_ns >= input_ns)
++                        @as(f64, @floatFromInt(now_ns - input_ns)) / 1_000_000.0
++                    else
++                        age_ms;
++                    log.info("telemetry input_to_frame_ms={d:.3} frame_age_ms={d:.3} copied_bytes={d}", .{
++                        itf_ms,
++                        age_ms,
++                        copied_bytes,
++                    });
++                }
+             }
+         }
+ 
+diff --git a/src/renderer.zig b/src/renderer.zig
+--- a/src/renderer.zig
++++ b/src/renderer.zig
+@@ -325,6 +325,27 @@ const RuntimeRenderer = union(enum) {
+         };
+     }
+ 
++    pub fn takeFrameProducedNs(self: *const RuntimeRenderer) i64 {
++        return switch (self.*) {
++            .arxant => |*renderer| renderer.takeFrameProducedNs(),
++            .opengl => |*renderer| renderer.takeFrameProducedNs(),
++        };
++    }
++
++    pub fn markInputTimestamp(self: *RuntimeRenderer) void {
++        switch (self.*) {
++            .arxant => |*renderer| renderer.markInputTimestamp(),
++            .opengl => |*renderer| renderer.markInputTimestamp(),
++        }
++    }
++
++    pub fn consumeInputTimestamp(self: *RuntimeRenderer) i64 {
++        return switch (self.*) {
++            .arxant => |*renderer| renderer.consumeInputTimestamp(),
++            .opengl => |*renderer| renderer.consumeInputTimestamp(),
++        };
++    }
++
+     pub fn setMacOSDisplayID(self: *RuntimeRenderer, id: u32, draw_now: *global.xev.Async) !void {
+         switch (self.*) {
+             .arxant => |*renderer| try renderer.setMacOSDisplayID(id, draw_now),
+diff --git a/src/renderer/Thread.zig b/src/renderer/Thread.zig
+--- a/src/renderer/Thread.zig
++++ b/src/renderer/Thread.zig
+@@ -490,6 +490,7 @@ fn wakeupCallback(
+         log.err("error draining mailbox err={}", .{err});
+ 
+     // Render immediately
++    t.renderer.markInputTimestamp();
+     _ = renderCallback(t, undefined, undefined, {});
+ 
+     // PageList mutations maintain their own compression dirty state. Checking
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -284,6 +284,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         /// present its rendered frame.
+         latest_frame: LatestFrame = .{},
+ 
++        /// Latest exported frame timestamps for gated latency telemetry.
++        last_pushed_ns: std.atomic.Value(i64) = .init(0),
++        last_input_ns: std.atomic.Value(i64) = .init(0),
++
+         /// Current font metrics defining our grid.
+         grid_metrics: font.Metrics,
+ 
+@@ -1107,9 +1111,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         /// Has no effect for renderers that do not export frames
+         /// (i.e. `ExportedFrame == void`).
+         pub fn pushFrame(self: *Self, frame: ExportedFrame) void {
++            const now_ns: i64 = @intCast(std.Io.Timestamp.now(global.io(), .awake).nanoseconds);
++            self.last_pushed_ns.store(now_ns, .release);
+             return self.latest_frame.push(global.io(), frame);
+         }
+ 
++        pub fn takeFrameProducedNs(self: *const Self) i64 {
++            return self.last_pushed_ns.load(.acquire);
++        }
++
++        pub fn markInputTimestamp(self: *Self) void {
++            const now_ns: i64 = @intCast(std.Io.Timestamp.now(global.io(), .awake).nanoseconds);
++            _ = self.last_input_ns.cmpxchgStrong(0, now_ns, .acq_rel, .acquire);
++        }
++
++        pub fn consumeInputTimestamp(self: *Self) i64 {
++            return self.last_input_ns.swap(0, .acq_rel);
++        }
++
+         /// Take the latest completed frame for the apprt to composite.
+         /// Returns null if no frame is available. The caller takes
+         /// ownership of the returned frame. Called on the main thread.

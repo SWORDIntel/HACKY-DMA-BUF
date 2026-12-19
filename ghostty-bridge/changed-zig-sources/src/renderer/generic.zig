@@ -284,6 +284,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// present its rendered frame.
         latest_frame: LatestFrame = .{},
 
+        /// Latest exported frame timestamps for gated latency telemetry.
+        last_pushed_ns: std.atomic.Value(i64) = .init(0),
+        last_input_ns: std.atomic.Value(i64) = .init(0),
+
         /// Current font metrics defining our grid.
         grid_metrics: font.Metrics,
 
@@ -1107,7 +1111,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Has no effect for renderers that do not export frames
         /// (i.e. `ExportedFrame == void`).
         pub fn pushFrame(self: *Self, frame: ExportedFrame) void {
+            const now_ns: i64 = @intCast(std.Io.Timestamp.now(global.io(), .awake).nanoseconds);
+            self.last_pushed_ns.store(now_ns, .release);
             return self.latest_frame.push(global.io(), frame);
+        }
+
+        pub fn takeFrameProducedNs(self: *const Self) i64 {
+            return self.last_pushed_ns.load(.acquire);
+        }
+
+        pub fn markInputTimestamp(self: *Self) void {
+            const now_ns: i64 = @intCast(std.Io.Timestamp.now(global.io(), .awake).nanoseconds);
+            _ = self.last_input_ns.cmpxchgStrong(0, now_ns, .acq_rel, .acquire);
+        }
+
+        pub fn consumeInputTimestamp(self: *Self) i64 {
+            return self.last_input_ns.swap(0, .acq_rel);
         }
 
         /// Take the latest completed frame for the apprt to composite.

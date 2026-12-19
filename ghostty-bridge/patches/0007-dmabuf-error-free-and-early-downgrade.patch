@@ -1,0 +1,31 @@
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -978,8 +978,10 @@
+             holder,
+             &err_,
+         ) orelse {
+-            if (err_) |err|
++            if (err_) |err| {
++                defer err.free();
+                 log.warn("failed to build dmabuf err={s}", .{err.f_message orelse "(unknown)"});
++            }
+             return error.DmabufBuildFailed;
+         };
+ 
+diff --git a/src/renderer/Arxant.zig b/src/renderer/Arxant.zig
+--- a/src/renderer/Arxant.zig
++++ b/src/renderer/Arxant.zig
+@@ -526,6 +526,12 @@
+ /// and submit it to the surface. Returns `true` if submitted, `false` if the
+ /// surface buffer pool is full (`AT_NOT_READY`).
+ pub fn submitFrame(self: *Arxant, r: *Renderer, target: *Target) !bool {
++    // Downgrade before submitting so an unhealthy presentation signal from GTK
++    // does not enqueue one more GPU-only frame that present() would evict.
++    if (r.presentationHealth() == .unhealthy) {
++        self.downgradeToMemory();
++    }
++
+     const screen_w = r.size.screen.width;
+     const screen_h = r.size.screen.height;
+     if (screen_w != self.last_extent_width or screen_h != self.last_extent_height) {

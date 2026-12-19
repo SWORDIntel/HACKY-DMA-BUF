@@ -10,10 +10,9 @@
 
 #include "arxant_renderer.h"
 
-/* Field-relationship invariants shared by memory and (future) DMA-BUF exported frames.
+/* Field-relationship invariants shared by memory and DMA-BUF exported frames.
  * A memory frame carries host pixels and no planes; a DMA-BUF frame carries 1..4 planes
- * and no host pixels. The renderer only exports memory frames today, so the DMA-BUF branch
- * is checked against a synthetic descriptor to pin the layout contract. */
+ * and no host pixels. */
 static void check_exported_frame_invariants(const struct at_exported_frame *frame)
 {
     if (frame->kind == AT_FRAME_KIND_MEMORY) {
@@ -87,6 +86,20 @@ int main(void)
     };
     assert(at_renderer_create(&rdesc, &renderer) == AT_SUCCESS);
     assert(renderer != NULL);
+
+    /* Force memory transport so host pixel readback checks stay deterministic on
+     * DMA-BUF-capable devices (default Auto would emit a DMA-BUF frame). */
+    struct at_route_policy memory_transport = {
+        .abi_version = AT_RENDERER_ABI_VERSION,
+        .struct_size = sizeof(struct at_route_policy),
+        .mode = AT_ROUTE_MODE_AUTO,
+        .content_backend = AT_CONTENT_BACKEND_AUTO,
+        .preferred_transport = AT_TRANSPORT_MEMORY,
+        .gtk_renderer = AT_GTK_RENDERER_AUTO,
+        .strict_no_backend_fallback = 0,
+        .strict_no_transport_fallback = 0,
+    };
+    assert(at_renderer_set_route_policy(renderer, &memory_transport) == AT_SUCCESS);
 
     printf("5. Verifying surface creation and validation...\n");
     struct at_surface *surface = NULL;

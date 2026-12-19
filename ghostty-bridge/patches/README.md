@@ -94,12 +94,38 @@ C ABI (`desktop/renderer/include/arxant_renderer.h`, Zig bindings
 - `0002-arxant-host-control.patch` — GTK host identity, dispatch ops, child
   environment export, launch handshake, and the host archive/`glib-2.0`/
   `jansson`/`pthread`/`epoxy` link wiring.
+- `0003-pin-negotiated-transport.patch` — pins the probed route before surface
+  creation so the producer does not export frames the consumer did not negotiate.
+  This is ARXANT's `0008-pin-negotiated-transport.patch`, unchanged except for its
+  filename in the standalone patch order.
+- `0004-bound-opengl-dmabuf-retries.patch` — bounds OpenGL-consumer DMA-BUF export
+  retries (three per context); repeated failures degrade the context instead of
+  retrying forever. ARXANT's `0009-bound-opengl-dmabuf-retries.patch`.
+- `0005-restore-gl-context.patch` — saves and restores the previously-current
+  GDK GL context around producer/consumer GL work instead of unconditionally
+  clearing it (GLX dispatch is context-sensitive). ARXANT's
+  `0010-restore-gl-context.patch`.
+- `0006-renderer-frame-telemetry.patch` — per-frame produced/input timestamps
+  across `Surface`, `Thread`, `generic` and the GTK snapshot path, logging
+  `input_to_frame_ms`/`frame_age_ms`. ARXANT's `0019-renderer-frame-telemetry.patch`.
+- `0007-dmabuf-error-free-and-early-downgrade.patch` — frees failed
+  `DmabufTextureBuilder.build` `GError` values and downgrades to memory before
+  `at_surface_submit` when presentation is unhealthy, so no doomed GPU-only frame
+  is enqueued. ARXANT's `0021-dmabuf-error-free-and-early-downgrade.patch`.
+- `0008-auto-route-requires-zero-copy.patch` — the `.auto` startup probe only
+  selects Vulkan when the negotiated transport is zero-copy (`dmabuf` or
+  `opaque_fd_gl`); explicit `.vulkan` keeps the plain availability probe. ARXANT's
+  `0023-auto-route-requires-zero-copy.patch`.
 
 ## Linux staging and acceptance
 
-`scripts/stage_ghostty.py` and `scripts/build_terminal.sh` enforce offline Linux source hygiene
-checks before staging (`desktop/renderer` and replayed `changed_sources` must not reference Apple,
-Metal, Objective-C, or Rio-VT modules). `scripts/build_terminal.sh build` packages `bin/ghostty`,
-the `bin/arxant-terminal` POSIX launcher, and `share/arxant-terminal/themes/{report-red,report-steel}.css`,
-leaving runtime GTK X11/Wayland acceptance explicitly unverified unless `--verify-acceptance` or
-`verify-acceptance` is run against a live `WAYLAND_DISPLAY` or `DISPLAY`.
+`scripts/stage_ghostty.py` replays the pinned Ghostty archive and all eight
+patches into a fresh private staging directory, verifying the archive
+fingerprint, each patch digest, clean application order, and each changed
+source's before/after SHA-256; it also enforces the Linux source hygiene rules
+(replayed `changed_sources` must not reference Apple, Metal, Objective-C or
+Rio-VT modules). `scripts/test_terminal_handoff.sh` builds the renderer crate
+and runs the C ABI frame-lease handoff through a real GTK4 window against a
+live `WAYLAND_DISPLAY` or `DISPLAY` (see `renderer/tests/gtk_x11_handoff.c`,
+including the production DMA-BUF import scenarios B09–B13). The full Ghostty
+application build/install remains in the ARXANT repository.

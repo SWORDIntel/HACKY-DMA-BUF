@@ -38,6 +38,19 @@ building derivative software.
 > The working reference commands here are in the root README and
 > [compatibility guide](../docs/COMPATIBILITY.md).
 
+For standalone **source replay** with the pinned Ghostty commit already in a
+local Git object store, run from this repository's root (no network or install):
+
+```sh
+build_dir="${XDG_STATE_HOME:-$HOME/.local/state}/hax/artifacts/hacky-dmabuf-ghostty-replay"
+python3 ghostty-bridge/scripts/stage_ghostty.py \
+  --objects "$HOME/.cache/terminal-provenance/ghostty.git" \
+  --build-dir "$build_dir" --output "$build_dir/ghostty"
+```
+
+Choose a new output path for each replay. This checks the archive and all three
+[patches](patches/README.md#patch-composition); it does not build the application.
+
 ## Offline checks of materialized trees
 
 The lock also records **observed local snapshot fingerprints** (`snapshot_sha256`), not upstream
@@ -129,37 +142,32 @@ python3 scripts/stage_ghostty.py \
     --build-dir "$BUILD_DIR" --output "$BUILD_DIR/ghostty-staged"
 ```
 
-The staging script uses only local Git objects, the tracked `desktop/upstream.lock.json`,
-`desktop/patches/ghostty/PATCHSET.json` and `0001-arxant-renderer.patch`; it never fetches or reads
-`desktop/vendor/ghostty`. It verifies the pinned commit type, full archive snapshot fingerprint,
-patch digest and paths, clean patch application, and each changed source's before/after SHA-256.
+The staging script uses only local Git objects, the tracked `ghostty-bridge/upstream.lock.json`
+and `ghostty-bridge/patches/PATCHSET.json` (eight patches); it never fetches or reads a vendor
+Ghostty tree. It verifies the pinned commit type, full archive snapshot fingerprint, each patch
+digest and path, clean ordered patch application, and each changed source's before/after SHA-256.
 A sibling temporary tree is removed on failure and published only after all checks pass; an
 existing output is never overwritten. The output must be below the explicit `BUILD_DIR` and
-outside `desktop/vendor/`; the optional `--lock`, `--manifest` and `--patch` overrides inspect
-alternate local inputs, not assert that they are trusted. A matching lock and patch demonstrate
-internal consistency with these local inputs, **not** upstream authenticity, signature validity,
-or complete build provenance. The optional `scripts/build_terminal.sh prepare|build` path
-independently stages fresh source under `BUILD_DIR` for each invocation and removes that tree when
-the command exits. The manual staging command above leaves its explicit output intact for
-inspection. AT-01 and the integrated desktop executable remain open.
+outside `vendor/` and `changed-zig-sources/`; the optional `--lock`, `--manifest` and `--patch`
+overrides inspect alternate local inputs, not assert that they are trusted. A matching lock and
+patch set demonstrate internal consistency with these local inputs, **not** upstream authenticity,
+signature validity, or complete build provenance.
 
 D1 verified a **local upstream Ghostty v1.4.0 GTK build**, not an ARXANT desktop build.
 Zig 0.17.0 was built from the SHA-256-pinned upstream source tarball; Debian packages provide
 GTK4 4.18.6, libadwaita 1.7.6 and gtk4-layer-shell 1.0.4. The resulting Ghostty binary reports
 GTK runtime, OpenGL renderer and X11/Wayland enabled. See
-[`terminal-local-baseline.md`](../docs/design/terminal-local-baseline.md#d1-upstream-build-evidence)
+[`terminal-local-baseline.md`](../docs/terminal-local-baseline.md#d1-upstream-build-evidence)
 for toolchain provenance, build flags and environment details. Successful compilation does not
 prove the Ghostty source tree's pinned commit identity or validate ARXANT's missing GTK/Vulkan
 integration or launch acceptance.
 
-`scripts/build_terminal.sh build` runs offline Linux source hygiene checks (rejecting Apple, Metal,
-Objective-C, and Rio-VT dependencies/sources in the ARXANT renderer and staged Ghostty sources),
-builds `libarxant_renderer.a`, `libterminal_host.a`, and the patched Ghostty GTK binary into
-`BUILD_DIR/out/bin/ghostty`, and stages the POSIX launcher `BUILD_DIR/out/bin/arxant-terminal`
-plus `BUILD_DIR/out/share/arxant-terminal/themes/{report-red,report-steel}.css`. Runtime GTK
-X11/Wayland acceptance remains separate and explicitly reported as unverified until
-`scripts/build_terminal.sh build --verify-acceptance` or
-`scripts/build_terminal.sh verify-acceptance` passes against a live `WAYLAND_DISPLAY` or `DISPLAY`.
+`scripts/build_terminal.sh` builds the interop renderer static library
+(`cargo build --release --frozen`) into `BUILD_DIR/cargo-target` and reports the
+library path. `verify-acceptance` builds it and then runs
+`scripts/test_terminal_handoff.sh` against a live `WAYLAND_DISPLAY` or `DISPLAY`.
+The full Ghostty application build/install (zig build, host library, themes,
+installer) remains in the ARXANT repository.
 
 `scripts/test_terminal_handoff.sh` requires Vulkan and a live Wayland (`WAYLAND_DISPLAY`) or X11
 (`DISPLAY`) display, renders a solid-color Vulkan clear through the Rust C ABI, then presents the
@@ -168,55 +176,25 @@ validates the bounded Vulkan-to-GTK handoff path only; it does not prove full Gh
 integration. A 2026-11-17 X11 run in `build/at02-handoff-real-20261117` passed red/green pixel
 checks, bounded pool recovery, two resize generations and four single-release GTK leases.
 
-The deterministic AT-03 visual workload is available with
-`python3 desktop/tests/terminal_visual_corpus.py --list` and
-`python3 desktop/tests/terminal_visual_corpus.py --case graphics/kitty-png` (other cases cover
-Unicode width/combining, emoji, shaping, bidi, and cursor/selection colors). Run it only in a
-terminal selected for inspection; `--reset` restores attributes. The Meson
-`terminal/visual_corpus` test verifies fixture bytes and protocol framing, **not** visual parity,
-GTK theme accessibility, or an accepted screenshot oracle.
+The deterministic AT-03 visual corpus and the Meson `terminal/visual_corpus`
+test live in the ARXANT repository (`desktop/tests/terminal_visual_corpus.py`);
+they are outside this reference repository's interop scope.
 
-## Optional dependency preparation and offline build attempt
+## Dependency preparation and renderer build
 
-Only run this path deliberately; neither ordinary `make` nor installation invokes Zig, Rust or a
-GPU. The Rio vendor source is needed by the Rust crate; materialize it with `sources rio` if
-missing. `prepare` and `build` do **not** read `desktop/vendor/ghostty`: each invocation replays
-the pinned Ghostty commit and tracked patch from a local bare Git object store into a new private
-`BUILD_DIR` staging tree. Use `GHOSTTY_OBJECTS` to supply that store or use the default
-`$HOME/.cache/terminal-provenance/ghostty.git` (it must already contain the pinned commit).
-Neither command fetches Ghostty source objects. The ignored vendor trees in this checkout include
-local ARXANT patches, so the upstream lock's snapshot fingerprints do **not** authenticate
-those modified trees or identify a patch revision.
-The Rust crate uses `Cargo.lock` and Rio's vendored Sugarloaf; Zig resolves package hashes from
-Ghostty's `build.zig.zon`. Review their licenses and transitive dependencies before redistribution.
+Only run this path deliberately; neither ordinary `make` nor installation invokes Rust or a
+GPU. The Rio vendor source is needed by the Rust crate and is vendored under `vendor/rio`.
+`prepare` is an explicit network-capable operation (`cargo fetch --locked --target
+<native-host>`) and does not build anything. `build` uses `cargo build --release --frozen` and
+never fetches. The upstream Ghostty source is replayed from a local bare Git object store only by
+`stage_ghostty.py` (for patch verification), not by this script.
 
 ```sh
-# Supply a local bare Ghostty Git store, or omit this export to use the documented default.
-export GHOSTTY_OBJECTS="$HOME/.cache/terminal-provenance/ghostty.git"
-# Prepare dependencies, stage the Linux build, and optionally run live display acceptance:
+# Prepare locked renderer dependencies, build the static library, and optionally run live GTK acceptance:
 BUILD_DIR="$PWD/build-terminal" scripts/build_terminal.sh prepare
 BUILD_DIR="$PWD/build-terminal" scripts/build_terminal.sh build
-# Or combine build staging with runtime GTK X11/Wayland acceptance:
-BUILD_DIR="$PWD/build-terminal" scripts/build_terminal.sh build --verify-acceptance
+BUILD_DIR="$PWD/build-terminal" DISPLAY=:0 scripts/build_terminal.sh verify-acceptance
 ```
-
-Before Cargo or Zig runs, both commands verify and stage the local Ghostty archive and tracked
-patch; missing objects or failed verification stop the command before either dependency step. The
-staged tree is cleaned up on success or failure, without overwriting `desktop/vendor/ghostty`.
-`prepare` is an explicit network-capable operation (`cargo fetch --locked --target <native-host>`
-and Zig `--fetch=all`, including lazy dependencies); it does not build or install a terminal.
-Limiting Cargo fetch to the native Linux target avoids fetching macOS-only crates. `build` uses
-`cargo build --frozen` and runs Zig in an unprivileged network namespace (`unshare -Urn`),
-failing closed when that isolation is unavailable. Keep the same `BUILD_DIR` and any explicit
-`ZIG_GLOBAL_CACHE_DIR` for both commands; Zig caches and Rust build output default to
-`BUILD_DIR`, not the vendor snapshot. Cargo's dependency cache remains under `CARGO_HOME`.
-The pinned Ghostty source declares Zig >= 0.17.0; a compatible Blueprint compiler (>= 0.20.0),
-GTK development dependencies and local Linux user namespace support are required. The script checks
-both the system and an explicitly supplied Blueprint compiler version, and can select a local 0.20.0
-compiler when the system version is older. If Zig cannot autodetect native libc paths, set
-`ZIG_LIBC_FILE` to an explicit native libc configuration.
-An absent/offline-unavailable dependency is an error, never an implicit network fetch during
-`build`.
 
 Historical evidence from a vendor-based build (before fresh staging was wired into this script):
 a local, network-isolated attempt with previously cached dependencies built the Rust release

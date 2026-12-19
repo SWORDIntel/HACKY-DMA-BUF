@@ -1,0 +1,25 @@
+diff --git a/src/renderer/arxant/Device.zig b/src/renderer/arxant/Device.zig
+--- a/src/renderer/arxant/Device.zig
++++ b/src/renderer/arxant/Device.zig
+@@ -225,6 +225,21 @@ pub fn configure(self: *Device, renderer: *arxant.Renderer) Error!void {
+     self.capabilities = caps;
+     self.transport = transportFromCapabilities(caps);
+ 
++    // Surface creation follows the policy preference, not the probed transport. Pin the
++    // negotiated route so a missing GL import extension cannot produce GPU-only frames
++    // for a memory consumer.
++    if (policy.preferred_transport != @intFromEnum(self.transport)) {
++        var selected_policy = policy;
++        selected_policy.preferred_transport = @intFromEnum(self.transport);
++        const pin_res = arxant.at_renderer_set_route_policy(renderer, &selected_policy);
++        if (pin_res != .success) {
++            log.warn("at_renderer_set_route_policy (negotiated transport) failed: {s}", .{
++                arxant.at_result_string(pin_res),
++            });
++            return mapResultError(pin_res);
++        }
++    }
++
+     if (caps.reject_reason != @intFromEnum(arxant.CapabilityRejectReason.none)) {
+         log.info("route rejected transport={} detail={s}", .{
+             caps.selected_transport,

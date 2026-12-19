@@ -15,6 +15,11 @@ const ExportedFrame = rendererpkg.Renderer.ExportedFrame;
 
 const log = std.log.scoped(.gtk_render_surface);
 
+fn telemetryEnabled() bool {
+    const val = std.c.getenv("ARXANT_TERMINAL_TELEMETRY") orelse return false;
+    return std.mem.eql(u8, std.mem.span(val), "1");
+}
+
 /// OpenGL entry points for the opaque-FD interop path. The GTK build links
 /// libepoxy, which provides the GL dispatch that the GDK GL context resolves,
 /// so these are declared directly instead of through a binding layer.
@@ -418,6 +423,10 @@ pub const RenderSurface = extern struct {
         // currently displaying.
         if (priv.core_surface) |core| {
             if (core.renderer.takeFrame()) |frame| {
+                const copied_bytes: usize = switch (frame.frame) {
+                    .memory => |m| m.pixels.len,
+                    .dmabuf, .opaque_fd_gl => 0,
+                };
                 self.rebuildTexture(frame) catch |err| switch (err) {
                     // GTK can't import our DMABUFs, e.g. due to an
                     // incompatible format modifier on multi-GPU setups.
@@ -433,6 +442,24 @@ pub const RenderSurface = extern struct {
 
                     else => log.warn("error building texture from frame err={}", .{err}),
                 };
+                if (telemetryEnabled()) {
+                    const now_ns: i64 = @intCast(std.Io.Timestamp.now(global.io(), .awake).nanoseconds);
+                    const produced_ns = core.renderer.takeFrameProducedNs();
+                    const input_ns = core.renderer.consumeInputTimestamp();
+                    const age_ms: f64 = if (produced_ns > 0 and now_ns >= produced_ns)
+                        @as(f64, @floatFromInt(now_ns - produced_ns)) / 1_000_000.0
+                    else
+                        0.0;
+                    const itf_ms: f64 = if (input_ns > 0 and now_ns >= input_ns)
+                        @as(f64, @floatFromInt(now_ns - input_ns)) / 1_000_000.0
+                    else
+                        age_ms;
+                    log.info("telemetry input_to_frame_ms={d:.3} frame_age_ms={d:.3} copied_bytes={d}", .{
+                        itf_ms,
+                        age_ms,
+                        copied_bytes,
+                    });
+                }
             }
         }
 
@@ -529,6 +556,21 @@ pub const RenderSurface = extern struct {
         priv.gl_generation +%= 1;
     }
 
+    fn saveGlContext() ?*gdk.GLContext {
+        const previous = gdk_c.gdk_gl_context_get_current();
+        if (previous) |context| _ = context.as(gobject.Object).ref();
+        return previous;
+    }
+
+    fn restoreGlContext(previous: ?*gdk.GLContext) void {
+        if (previous) |context| {
+            gdk_c.gdk_gl_context_make_current(context);
+            context.as(gobject.Object).unref();
+        } else {
+            gdk_c.gdk_gl_context_clear_current();
+        }
+    }
+
     /// Fill an `at_gl_context_probe`-shaped struct with the live GL context.
     /// Returns false (leaving the probe zeroed) when no context is available,
     /// which makes the renderer refuse the opaque-FD transport instead of
@@ -539,10 +581,9 @@ pub const RenderSurface = extern struct {
         const context = self.ensureGlContext() orelse return false;
         const priv = self.private();
 
+        const previous = saveGlContext();
         gdk_c.gdk_gl_context_make_current(context);
-        defer if (gdk_c.gdk_gl_context_get_current()) |current| {
-            if (current == context) gdk_c.gdk_gl_context_clear_current();
-        };
+        defer restoreGlContext(previous);
 
         var major: c_int = 0;
         var minor: c_int = 0;
@@ -709,8 +750,9 @@ pub const RenderSurface = extern struct {
             sync: gl.GLsync = null,
 
             fn releaseGl(h: *@This()) void {
+                const previous = Self.saveGlContext();
                 gdk_c.gdk_gl_context_make_current(h.context);
-                defer gdk_c.gdk_gl_context_clear_current();
+                defer Self.restoreGlContext(previous);
                 if (h.sync) |sync| gl.glDeleteSync(sync);
                 h.sync = null;
                 if (h.signal_semaphore != 0) {
@@ -746,6 +788,7 @@ pub const RenderSurface = extern struct {
                 holder.releaseGl();
                 _ = holder.frame.notifyConsumerDone(false);
                 holder.frame.deinit();
+                holder.context.as(gobject.Object).unref();
                 holder.alloc.destroy(holder);
             }
         };
@@ -756,11 +799,12 @@ pub const RenderSurface = extern struct {
 
         holder.* = .{ .alloc = alloc, .frame = frame, .context = context };
         errdefer holder.frame.deinit();
+        _ = context.as(gobject.Object).ref();
+        errdefer context.as(gobject.Object).unref();
 
+        const previous = saveGlContext();
         gdk_c.gdk_gl_context_make_current(context);
-        defer if (gdk_c.gdk_gl_context_get_current()) |current| {
-            if (current == context) gdk_c.gdk_gl_context_clear_current();
-        };
+        defer restoreGlContext(previous);
         while (gl.glGetError() != gl.NO_ERROR) {}
 
         gl.glCreateMemoryObjectsEXT(1, &holder.memory_object);
@@ -873,7 +917,6 @@ pub const RenderSurface = extern struct {
             _ = holder.frame.notifyConsumerDone(true);
             return error.OpaqueGlUnavailable;
         };
-        gdk_c.gdk_gl_context_clear_current();
 
         log.debug("imported opaque-FD GL frame sequence={} {}x{}", .{
             frame.sequence,
@@ -935,8 +978,10 @@ pub const RenderSurface = extern struct {
             holder,
             &err_,
         ) orelse {
-            if (err_) |err|
+            if (err_) |err| {
+                defer err.free();
                 log.warn("failed to build dmabuf err={s}", .{err.f_message orelse "(unknown)"});
+            }
             return error.DmabufBuildFailed;
         };
 

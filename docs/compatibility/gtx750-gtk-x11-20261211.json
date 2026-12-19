@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "gtx750-gtk-x11-20261211",
+  "date": "2026-12-11",
+  "gpu": "NVIDIA GeForce GTX 750",
+  "driver": "NVIDIA 550.163.01 on Linux 7.0.14-30-pve",
+  "session": "x11",
+  "compositor": "unknown",
+  "consumer": "GTK 4.18.6",
+  "transport": "opaque_fd_gl",
+  "scope": "gtk-handoff",
+  "outcome": "pass",
+  "evidence": [
+    "docs/compatibility/2026-12-11-pre-reboot-driver-baseline.md (X11 handoff and log digest)"
+  ],
+  "notes": "Standalone harness verified four opaque-FD GL frames, pixels across resize, and lease release. Memory scenarios also passed. The native DMA-BUF case was skipped: no exportable modifier on the selected Vulkan device. No Ghostty launch, Wayland acceptance, direct scanout, or CUDA execution was verified."
+}

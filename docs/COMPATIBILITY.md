@@ -55,10 +55,26 @@ Avoid committing hostnames, user paths, serial numbers, environment dumps,
 unredacted debug logs or other sensitive machine identifiers. Raw evidence
 may be retained privately with its digest and a sanitised summary here.
 
-## Existing observation
+## Driver and reboot records
 
-`gtx750-gtk-x11-20261117.json` records the documented standalone Vulkan-to-
-GTK X11 handoff with pixel/resize/lease checks. It is **not** a COSMIC,
-Wayland, full Ghostty or end-to-end zero-copy certification. Review the
-referenced historical reports rather than extending the observation by
-inference.
+- [2026-12-11 pre-reboot driver baseline](compatibility/2026-12-11-pre-reboot-driver-baseline.md): CUDA initialization, UVM resolution, kernel driver warnings, and the post-reboot comparison checklist. This operational note is outside the graphics compatibility matrix.
+
+## Recorded GTK/X11 observations
+
+The [November handoff](compatibility/gtx750-gtk-x11-20261117.json) and
+[December pre-reboot handoff](compatibility/gtx750-gtk-x11-20261211.json) record
+standalone Vulkan-to-GTK X11 pixel, resize and lease checks using opaque-FD GL.
+The [Lavapipe comparison](compatibility/lavapipe-gtk-x11-20261211.json) separately
+records an actual GTK DMA-BUF import from a CPU Vulkan producer.
+
+The [2026-12-18 post-reboot re-runs](compatibility/2026-12-18-post-reboot-handoff.md)
+re-record both routes against the current renderer slot lifecycle with a
+hardened harness (transient GetImage/BadMatch tolerance, bounded first-touch
+upload retries): [GTX 750 opaque-FD GL](compatibility/gtx750-gtk-x11-20261218.json)
+4/4 and [Lavapipe production DMA-BUF](compatibility/lavapipe-gtk-x11-20261218.json)
+4/4 (bounded 3-slot pool reuse, resize-generation handoff, zero-readback,
+runtime memory fallback). The same harness then qualified the **Wayland**
+consumer under headless weston: [Lavapipe DMA-BUF](compatibility/lavapipe-weston-headless-20261218.json)
+3/3 and [NVIDIA EGL memory](compatibility/gtx750-weston-headless-20261218.json)
+3/3. None of these observations qualifies native NVIDIA DMA-BUF, native desktop
+compositor sessions, a full Ghostty launch or direct compositor scanout.

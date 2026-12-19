@@ -28,9 +28,11 @@ pub const DEFAULT_FENCE_WAIT_TIMEOUT_NS: u64 = 5_000_000_000;
 // driver-independent linear layout requested for offscreen slot targets.
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
-// DRM_FORMAT_RGBA8888 / DRM_FORMAT_BGRA8888 fourcc codes (little-endian byte order).
-pub const DRM_FORMAT_RGBA8888: u32 = 0x4142_4752;
-pub const DRM_FORMAT_BGRA8888: u32 = 0x4152_4742;
+// DRM fourcc codes (little-endian byte order):
+// - VK_FORMAT_R8G8B8A8_UNORM ([R,G,B,A] in memory) == DRM_FORMAT_ABGR8888 ('A','B','2','4').
+// - VK_FORMAT_B8G8R8A8_UNORM ([B,G,R,A] in memory) == DRM_FORMAT_ARGB8888 ('A','R','2','4').
+pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 
 // Compiled from src/shaders/image.frag with glslangValidator -V.
 const IMAGE_FRAG_SPV: &[u32] = &[
@@ -660,82 +662,134 @@ fn write_reject_detail(buf: &mut [std::ffi::c_char; 128], msg: &str) {
     }
 }
 
-/// Probe whether a physical device can export a DRM-format-modifier (linear) image
+/// Discover single-plane exportable DRM format modifiers usable as a DMA-BUF
+/// color attachment on `physical_device` for `format`, preferring `DRM_FORMAT_MOD_LINEAR`.
+pub fn discover_exportable_dmabuf_modifiers(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    format: vk::Format,
+) -> Vec<u64> {
+    let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::SAMPLED;
+
+    let mut drm_props_list = vk::DrmFormatModifierPropertiesListEXT::default();
+    let mut fmt_props2 = vk::FormatProperties2::default();
+    fmt_props2.p_next = &mut drm_props_list as *mut _ as *mut std::ffi::c_void;
+    unsafe {
+        instance.get_physical_device_format_properties2(physical_device, format, &mut fmt_props2);
+    }
+
+    let count = drm_props_list.drm_format_modifier_count as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut modifiers = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+    let mut drm_props_list2 = vk::DrmFormatModifierPropertiesListEXT::default()
+        .drm_format_modifier_properties(&mut modifiers);
+    let mut fmt_props2b = vk::FormatProperties2::default();
+    fmt_props2b.p_next = &mut drm_props_list2 as *mut _ as *mut std::ffi::c_void;
+    unsafe {
+        instance.get_physical_device_format_properties2(physical_device, format, &mut fmt_props2b);
+    }
+
+    let mut supported = Vec::new();
+    for m in modifiers {
+        if m.drm_format_modifier == DRM_FORMAT_MOD_INVALID
+            || m.drm_format_modifier_plane_count != 1
+            || !m
+                .drm_format_modifier_tiling_features
+                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+        {
+            continue;
+        }
+        let ext_img_fmt_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut drm_modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+            .drm_format_modifier(m.drm_format_modifier);
+        drm_modifier_info.p_next = &ext_img_fmt_info as *const _ as *const std::ffi::c_void;
+        let mut img_fmt_info2 = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(usage)
+            .flags(vk::ImageCreateFlags::empty());
+        img_fmt_info2.p_next = &drm_modifier_info as *const _ as *const std::ffi::c_void;
+
+        let mut ext_img_props = vk::ExternalImageFormatProperties::default();
+        let mut img_fmt_props2 =
+            vk::ImageFormatProperties2::default().push_next(&mut ext_img_props);
+        let res = unsafe {
+            instance.get_physical_device_image_format_properties2(
+                physical_device,
+                &img_fmt_info2,
+                &mut img_fmt_props2,
+            )
+        };
+        let extent = img_fmt_props2.image_format_properties.max_extent;
+        if res.is_ok()
+            && extent.width > 0
+            && extent.height > 0
+            && ext_img_props
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        {
+            if m.drm_format_modifier == DRM_FORMAT_MOD_LINEAR {
+                supported.insert(0, m.drm_format_modifier);
+            } else {
+                supported.push(m.drm_format_modifier);
+            }
+        }
+    }
+    supported
+}
+
+/// Partition discovered modifiers into an ordered list of candidate modifier sets
+/// to try during image creation: `DRM_FORMAT_MOD_LINEAR` alone first (for universal
+/// multi-GPU / GDK compatibility), followed by any remaining exportable modifiers.
+pub fn order_dmabuf_modifier_candidates(modifiers: &[u64]) -> Vec<Vec<u64>> {
+    let mut batches = Vec::new();
+    let mut fallback = Vec::new();
+    let mut has_linear = false;
+    for &m in modifiers {
+        if m == DRM_FORMAT_MOD_INVALID {
+            continue;
+        }
+        if m == DRM_FORMAT_MOD_LINEAR {
+            has_linear = true;
+        } else if !fallback.contains(&m) {
+            fallback.push(m);
+        }
+    }
+    if has_linear {
+        batches.push(vec![DRM_FORMAT_MOD_LINEAR]);
+    }
+    if !fallback.is_empty() {
+        batches.push(fallback);
+    }
+    batches
+}
+
+/// Map pixel format to DRM fourcc for single-plane DMA-BUF export.
+pub fn pixel_format_to_drm_fourcc(format: AtPixelFormat) -> Result<u32, AtResult> {
+    match format {
+        AtPixelFormat::Rgba8 => Ok(DRM_FORMAT_ABGR8888),
+        AtPixelFormat::Bgra8 => Ok(DRM_FORMAT_ARGB8888),
+        _ => Err(AtResult::Unsupported),
+    }
+}
+
+/// Probe whether a physical device can export a DRM-format-modifier image
 /// as a DMA-BUF fd usable as a color attachment.
 fn probe_dmabuf_support(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     format: vk::Format,
 ) -> bool {
-    let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
-        | vk::ImageUsageFlags::TRANSFER_SRC
-        | vk::ImageUsageFlags::SAMPLED;
-
-    let ext_img_fmt_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let mut drm_modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-        .drm_format_modifier(DRM_FORMAT_MOD_LINEAR);
-    drm_modifier_info.p_next = &ext_img_fmt_info as *const _ as *const std::ffi::c_void;
-    let mut img_fmt_info2 = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(format)
-        .ty(vk::ImageType::TYPE_2D)
-        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(usage)
-        .flags(vk::ImageCreateFlags::empty());
-    img_fmt_info2.p_next = &drm_modifier_info as *const _ as *const std::ffi::c_void;
-
-    // First pass discovers the modifier count and external-memory features. The
-    // `DrmFormatModifierPropertiesListEXT` extension struct only implements
-    // `ExtendsFormatProperties2` in ash 0.38, so the p_next chain is linked manually.
-    let mut ext_img_props = vk::ExternalImageFormatProperties::default();
-    let mut drm_props_list = vk::DrmFormatModifierPropertiesListEXT::default();
-    drm_props_list.p_next = &mut ext_img_props as *mut _ as *mut std::ffi::c_void;
-    let mut img_fmt_props2 = vk::ImageFormatProperties2::default();
-    img_fmt_props2.p_next = &mut drm_props_list as *mut _ as *mut std::ffi::c_void;
-    let res = unsafe {
-        instance.get_physical_device_image_format_properties2(
-            physical_device,
-            &img_fmt_info2,
-            &mut img_fmt_props2,
-        )
-    };
-    if res.is_err() {
-        return false;
-    }
-    let exportable = ext_img_props
-        .external_memory_properties
-        .external_memory_features
-        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE);
-    if !exportable {
-        return false;
-    }
-
-    let count = drm_props_list.drm_format_modifier_count as usize;
-    if count == 0 {
-        return false;
-    }
-    let mut modifiers = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
-    let mut drm_props_list2 = vk::DrmFormatModifierPropertiesListEXT::default()
-        .drm_format_modifier_properties(&mut modifiers);
-    let mut img_fmt_props2b = vk::ImageFormatProperties2::default();
-    img_fmt_props2b.p_next = &mut drm_props_list2 as *mut _ as *mut std::ffi::c_void;
-    if unsafe {
-        instance.get_physical_device_image_format_properties2(
-            physical_device,
-            &img_fmt_info2,
-            &mut img_fmt_props2b,
-        )
-    }
-    .is_err()
-    {
-        return false;
-    }
-    modifiers.iter().any(|m| {
-        m.drm_format_modifier == DRM_FORMAT_MOD_LINEAR
-            && m.drm_format_modifier_tiling_features
-                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
-    })
+    !discover_exportable_dmabuf_modifiers(instance, physical_device, format).is_empty()
 }
+
 
 /// Evaluate Vulkan + GL probe inputs and route policy into a deterministic capability report.
 pub fn evaluate_capabilities(
@@ -913,20 +967,36 @@ pub fn evaluate_capabilities(
             || !probe.has_ext_image_drm_format_modifier
             || !probe.has_ext_memory_fd
             || !probe.has_ext_semaphore_fd;
-        caps.reject_reason = if missing_extension {
-            AtCapabilityRejectReason::MissingExtension as u32
+        if missing_extension {
+            caps.reject_reason = AtCapabilityRejectReason::MissingExtension as u32;
+            write_reject_detail(
+                &mut caps.reject_detail,
+                "VK_EXT_external_memory_dma_buf or DRM format modifier extension missing",
+            );
+        } else if !probe.has_dmabuf_entrypoints {
+            caps.reject_reason = AtCapabilityRejectReason::MissingEntrypoint as u32;
+            write_reject_detail(
+                &mut caps.reject_detail,
+                "required DMA-BUF DRM format modifier entrypoint missing",
+            );
         } else {
-            AtCapabilityRejectReason::UnsupportedFormatUsage as u32
-        };
-        write_reject_detail(
-            &mut caps.reject_detail,
-            if missing_extension {
-                "VK_EXT_external_memory_dma_buf or DRM format modifier extension missing"
-            } else {
-                "DMA-BUF DRM-format-modifier image format/usage unsupported"
-            },
-        );
+            caps.reject_reason = AtCapabilityRejectReason::UnsupportedFormatUsage as u32;
+            write_reject_detail(
+                &mut caps.reject_detail,
+                "DMA-BUF DRM-format-modifier image format/usage unsupported",
+            );
+        }
     }
+
+    let vulkan_healthy =
+        probe.vulkan_available && !probe.device_lost && !probe.accelerated_halted;
+    let fallback_content_backend = if vulkan_healthy {
+        AtContentBackend::Vulkan as u32
+    } else if policy.strict_no_backend_fallback == 0 {
+        AtContentBackend::OpenGl as u32
+    } else {
+        AtContentBackend::Vulkan as u32
+    };
 
     if forces_opengl {
         caps.selected_content_backend = AtContentBackend::OpenGl as u32;
@@ -937,7 +1007,7 @@ pub fn evaluate_capabilities(
             AtGtkRendererKind::Gl as u32
         };
     } else if preferred == AtTransportKind::Dmabuf as u32 {
-        caps.selected_content_backend = AtContentBackend::Vulkan as u32;
+        caps.selected_content_backend = fallback_content_backend;
         caps.selected_transport = if dmabuf_selectable {
             AtTransportKind::Dmabuf as u32
         } else {
@@ -945,23 +1015,62 @@ pub fn evaluate_capabilities(
         };
         caps.selected_gtk_renderer = if policy.gtk_renderer != AtGtkRendererKind::Auto as u32 {
             policy.gtk_renderer
-        } else {
+        } else if dmabuf_selectable {
             AtGtkRendererKind::Vulkan as u32
+        } else {
+            AtGtkRendererKind::Gl as u32
         };
-    } else if dmabuf_selectable {
+    } else if preferred == AtTransportKind::OpaqueFdGl as u32 {
+        caps.selected_content_backend = fallback_content_backend;
+        if caps.opaque_fd_gl_supported == 1 {
+            caps.selected_transport = AtTransportKind::OpaqueFdGl as u32;
+            caps.selected_gtk_renderer = if policy.gtk_renderer != AtGtkRendererKind::Auto as u32 {
+                policy.gtk_renderer
+            } else {
+                AtGtkRendererKind::Ngl as u32
+            };
+        } else if gl_probe.is_some()
+            && !policy_disallows
+            && dmabuf_selectable
+            && policy.strict_no_transport_fallback == 0
+        {
+            // Opaque-FD was preferred and a GL probe is present, but the GL
+            // consumer cannot import it (e.g. GL_EXT_semaphore_fd or a
+            // device-UUID match missing); fall forward to DMA-BUF, which keeps
+            // the same zero-copy Vulkan content, before dropping to memory.
+            // Without a GL probe the consumer identity is unverified and the
+            // route stays conservative (memory). The negotiated route is
+            // ACCEPTED, so any rejection detail about the abandoned opaque-FD
+            // preference is cleared.
+            caps.selected_content_backend = AtContentBackend::Vulkan as u32;
+            caps.selected_transport = AtTransportKind::Dmabuf as u32;
+            caps.reject_reason = AtCapabilityRejectReason::None as u32;
+            caps.reject_detail.fill(0);
+            caps.selected_gtk_renderer = if policy.gtk_renderer != AtGtkRendererKind::Auto as u32 {
+                policy.gtk_renderer
+            } else {
+                AtGtkRendererKind::Vulkan as u32
+            };
+        } else {
+            caps.selected_transport = AtTransportKind::Memory as u32;
+            caps.selected_gtk_renderer = if policy.gtk_renderer != AtGtkRendererKind::Auto as u32 {
+                policy.gtk_renderer
+            } else {
+                AtGtkRendererKind::Gl as u32
+            };
+        }
+    } else if !policy_disallows && dmabuf_selectable {
         // Auto route prefers DMA-BUF when available.
         caps.selected_content_backend = AtContentBackend::Vulkan as u32;
         caps.selected_transport = AtTransportKind::Dmabuf as u32;
         caps.reject_reason = AtCapabilityRejectReason::None as u32;
+        caps.reject_detail.fill(0);
         caps.selected_gtk_renderer = if policy.gtk_renderer != AtGtkRendererKind::Auto as u32 {
             policy.gtk_renderer
         } else {
             AtGtkRendererKind::Vulkan as u32
         };
-    } else if caps.opaque_fd_gl_supported == 1
-        && (preferred == AtTransportKind::Auto as u32
-            || preferred == AtTransportKind::OpaqueFdGl as u32)
-    {
+    } else if !policy_disallows && caps.opaque_fd_gl_supported == 1 {
         caps.selected_content_backend = AtContentBackend::Vulkan as u32;
         caps.selected_transport = AtTransportKind::OpaqueFdGl as u32;
         caps.selected_gtk_renderer = if policy.gtk_renderer != AtGtkRendererKind::Auto as u32 {
@@ -970,14 +1079,7 @@ pub fn evaluate_capabilities(
             AtGtkRendererKind::Ngl as u32
         };
     } else {
-        caps.selected_content_backend =
-            if probe.vulkan_available && !probe.device_lost && !probe.accelerated_halted {
-                AtContentBackend::Vulkan as u32
-            } else if policy.strict_no_backend_fallback == 0 {
-                AtContentBackend::OpenGl as u32
-            } else {
-                AtContentBackend::Vulkan as u32
-            };
+        caps.selected_content_backend = fallback_content_backend;
         caps.selected_transport = AtTransportKind::Memory as u32;
         caps.selected_gtk_renderer = if policy.gtk_renderer != AtGtkRendererKind::Auto as u32 {
             policy.gtk_renderer
@@ -2197,7 +2299,9 @@ impl VulkanContext {
     }
 }
 
-pub(crate) const MAX_GPU_MASKS: usize = 1024;
+const MAX_GPU_MASKS_PER_BATCH: usize = 1024;
+// Bound descriptor pools and pipeline objects even for tiny glyphs below the byte cap.
+pub(crate) const MAX_GPU_MASKS_PER_FRAME: usize = 16 * MAX_GPU_MASKS_PER_BATCH;
 pub(crate) const MAX_GPU_BG_RECTS: usize = 1024;
 pub(crate) const MAX_GPU_MASK_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_GPU_IMAGES: usize = 128;
@@ -2249,6 +2353,7 @@ pub(crate) fn image_gpu_eligible_dims(
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct MaskPush {
     origin: [i32; 2],
     size: [u32; 2],
@@ -2263,9 +2368,8 @@ struct MaskPush {
 struct MaskDraw<'a> {
     ctx: &'a VulkanContext,
     handles: Option<VkDrawHandles>,
-    set: vk::DescriptorSet,
+    items: Vec<(vk::DescriptorSet, MaskPush)>,
     alloc_bytes: u64,
-    push: MaskPush,
     clip: vk::Rect2D,
 }
 
@@ -2274,14 +2378,40 @@ impl<'a> MaskDraw<'a> {
         self.handles.take().map(|h| (h, self.alloc_bytes))
     }
 
-    fn new(
+    // Batches share a render pass and submission fence. Keep painter order across
+    // pool boundaries; an early error drops every previously prepared batch.
+    fn glyph_batches(
         ctx: &'a VulkanContext,
         pass: vk::RenderPass,
-        run: &AtTextRun,
-        glyph: &StoredGlyph,
+        runs: &[(&AtTextRun, &StoredGlyph)],
         clip: AtRect,
         pixel_format: AtPixelFormat,
-    ) -> Result<Self, AtResult> {
+    ) -> Result<Vec<Self>, AtResult> {
+        let chunks = runs.chunks(MAX_GPU_MASKS_PER_BATCH);
+        let mut batches = Vec::new();
+        batches
+            .try_reserve_exact(chunks.len())
+            .map_err(|_| AtResult::OutOfMemory)?;
+        let mut sources = Vec::new();
+        sources
+            .try_reserve_exact(runs.len().min(MAX_GPU_MASKS_PER_BATCH))
+            .map_err(|_| AtResult::OutOfMemory)?;
+        for chunk in chunks {
+            sources.clear();
+            for (run, glyph) in chunk {
+                let push = Self::glyph_push(run, glyph, pixel_format)?;
+                sources.push((glyph.data.as_slice(), push));
+            }
+            batches.push(Self::new_sources(ctx, pass, &sources, MASK_FRAG_SPV, clip)?);
+        }
+        Ok(batches)
+    }
+
+    fn glyph_push(
+        run: &AtTextRun,
+        glyph: &StoredGlyph,
+        pixel_format: AtPixelFormat,
+    ) -> Result<MaskPush, AtResult> {
         let count = glyph
             .width
             .checked_mul(glyph.height)
@@ -2294,15 +2424,6 @@ impl<'a> MaskDraw<'a> {
         {
             return Err(AtResult::InvalidArgument);
         }
-        let byte_size = count.checked_add(3).ok_or(AtResult::InvalidArgument)? & !3;
-        let limits = unsafe {
-            ctx.instance
-                .get_physical_device_properties(ctx.physical_device)
-        }
-        .limits;
-        if byte_size as u64 > u64::from(limits.max_storage_buffer_range) {
-            return Err(AtResult::Unsupported);
-        }
         let [r, g, b, a] = run.color_rgba.to_ne_bytes();
         // Match the raw RGBA readback contract of clear_color_from_u32 on BGRA attachments.
         let (r, b) = if pixel_format == AtPixelFormat::Bgra8 {
@@ -2310,22 +2431,15 @@ impl<'a> MaskDraw<'a> {
         } else {
             (r, b)
         };
-        Self::new_source(
-            ctx,
-            pass,
-            &glyph.data,
-            MaskPush {
-                origin: [run.x, run.y],
-                size: [glyph.width, glyph.height],
-                color: [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0],
-                source_origin: [0; 2],
-                source_size: [0; 2],
-                stride_words: 0,
-                swap_red_blue: 0,
-            },
-            MASK_FRAG_SPV,
-            clip,
-        )
+        Ok(MaskPush {
+            origin: [run.x, run.y],
+            size: [glyph.width, glyph.height],
+            color: [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0],
+            source_origin: [0; 2],
+            source_size: [0; 2],
+            stride_words: 0,
+            swap_red_blue: 0,
+        })
     }
 
     fn new_image(
@@ -2419,8 +2533,39 @@ impl<'a> MaskDraw<'a> {
         frag_spv: &[u32],
         clip: AtRect,
     ) -> Result<Self, AtResult> {
-        let count = data.len();
-        let byte_size = count.checked_add(3).ok_or(AtResult::InvalidArgument)? & !3;
+        Self::new_sources(ctx, pass, &[(data, push)], frag_spv, clip)
+    }
+
+    fn new_sources(
+        ctx: &'a VulkanContext,
+        pass: vk::RenderPass,
+        sources: &[(&[u8], MaskPush)],
+        frag_spv: &[u32],
+        clip: AtRect,
+    ) -> Result<Self, AtResult> {
+        let limits = unsafe { ctx.instance.get_physical_device_properties(ctx.physical_device) }.limits;
+        let alignment = limits.min_storage_buffer_offset_alignment.max(4) as usize;
+        // Each shader sees its own word-padded slice. Device-required gaps
+        // count toward the allocation, not the existing mask payload budget.
+        let mut ranges = Vec::new();
+        ranges.try_reserve_exact(sources.len()).map_err(|_| AtResult::OutOfMemory)?;
+        let mut byte_size = 0usize;
+        let mut payload = 0usize;
+        for (data, _) in sources {
+            let size = data.len().checked_next_multiple_of(4).ok_or(AtResult::InvalidArgument)?;
+            payload = payload.checked_add(size).ok_or(AtResult::InvalidArgument)?;
+            if size == 0 || payload > MAX_GPU_MASK_BYTES {
+                return Err(AtResult::InvalidArgument);
+            }
+            if size > limits.max_storage_buffer_range as usize {
+                return Err(AtResult::Unsupported);
+            }
+            let offset = byte_size
+                .checked_next_multiple_of(alignment)
+                .ok_or(AtResult::InvalidArgument)?;
+            byte_size = offset.checked_add(size).ok_or(AtResult::InvalidArgument)?;
+            ranges.push((offset, size));
+        }
         let mut draw = Self {
             ctx,
             handles: Some(VkDrawHandles {
@@ -2433,7 +2578,7 @@ impl<'a> MaskDraw<'a> {
                 frag: vk::ShaderModule::null(),
                 pipeline: vk::Pipeline::null(),
             }),
-            set: vk::DescriptorSet::null(),
+            items: Vec::new(),
             alloc_bytes: byte_size as u64,
             clip: vk::Rect2D {
                 offset: vk::Offset2D {
@@ -2445,8 +2590,8 @@ impl<'a> MaskDraw<'a> {
                     height: clip.height,
                 },
             },
-            push,
         };
+        draw.items.try_reserve_exact(sources.len()).map_err(|_| AtResult::OutOfMemory)?;
         let device = &ctx.device;
         let h = draw.handles.as_mut().unwrap();
         let buffer_info = vk::BufferCreateInfo::default()
@@ -2474,8 +2619,11 @@ impl<'a> MaskDraw<'a> {
             let ptr = device
                 .map_memory(h.memory, 0, req.size, vk::MemoryMapFlags::empty())
                 .map_err(|_| AtResult::DeviceLost)? as *mut u8;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, count);
-            std::ptr::write_bytes(ptr.add(count), 0, byte_size - count);
+            for ((data, _), &(offset, size)) in sources.iter().zip(&ranges) {
+                let dst = ptr.add(offset);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                std::ptr::write_bytes(dst.add(data.len()), 0, size - data.len());
+            }
             let flush = device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
                 .memory(h.memory)
                 .offset(0)
@@ -2497,39 +2645,45 @@ impl<'a> MaskDraw<'a> {
         .map_err(|_| AtResult::DeviceLost)?;
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 1,
+            descriptor_count: sources.len() as u32,
         }];
         h.pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .pool_sizes(&pool_sizes)
-                    .max_sets(1),
+                    .max_sets(sources.len() as u32),
                 None,
             )
         }
         .map_err(|_| AtResult::DeviceLost)?;
-        draw.set = unsafe {
+        let mut layouts = Vec::new();
+        layouts.try_reserve_exact(sources.len()).map_err(|_| AtResult::OutOfMemory)?;
+        layouts.resize(sources.len(), h.set_layout);
+        let sets = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(h.pool)
-                    .set_layouts(&[h.set_layout]),
+                    .set_layouts(&layouts),
             )
         }
-        .map_err(|_| AtResult::DeviceLost)?[0];
-        let buffer_descriptor = [vk::DescriptorBufferInfo::default()
-            .buffer(h.buffer)
-            .offset(0)
-            .range(byte_size as u64)];
-        unsafe {
-            device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(draw.set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buffer_descriptor)],
-                &[],
-            )
-        };
+        .map_err(|_| AtResult::DeviceLost)?;
+        for ((set, (offset, size)), &(_, push)) in sets.into_iter().zip(ranges).zip(sources) {
+            let descriptor = [vk::DescriptorBufferInfo::default()
+                .buffer(h.buffer)
+                .offset(offset as u64)
+                .range(size as u64)];
+            unsafe {
+                device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&descriptor)],
+                    &[],
+                );
+            }
+            draw.items.push((set, push));
+        }
         let ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
@@ -2631,26 +2785,45 @@ impl<'a> MaskDraw<'a> {
                     max_depth: 1.0,
                 }],
             );
-            device.cmd_set_scissor(cmd, 0, &[self.clip]);
-            device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                h.layout,
-                0,
-                &[self.set],
-                &[],
-            );
-            device.cmd_push_constants(
-                cmd,
-                h.layout,
-                vk::ShaderStageFlags::FRAGMENT,
-                0,
-                std::slice::from_raw_parts(
-                    (&self.push as *const MaskPush).cast::<u8>(),
-                    std::mem::size_of::<MaskPush>(),
-                ),
-            );
-            device.cmd_draw(cmd, 3, 1, 0, 0);
+            for (set, push) in &self.items {
+                // The vertex shader emits a full-screen triangle. Reject pixels
+                // outside the destination before invoking the fragment shader.
+                let x = i64::from(push.origin[0]);
+                let y = i64::from(push.origin[1]);
+                let cx = i64::from(self.clip.offset.x);
+                let cy = i64::from(self.clip.offset.y);
+                let left = x.max(cx).max(0);
+                let top = y.max(cy).max(0);
+                let right = (x + i64::from(push.size[0]))
+                    .min(cx + i64::from(self.clip.extent.width)).min(i64::from(width));
+                let bottom = (y + i64::from(push.size[1]))
+                    .min(cy + i64::from(self.clip.extent.height)).min(i64::from(height));
+                if right <= left || bottom <= top {
+                    continue;
+                }
+                let scissor = vk::Rect2D {
+                    offset: vk::Offset2D { x: left as i32, y: top as i32 },
+                    extent: vk::Extent2D {
+                        width: (right - left) as u32,
+                        height: (bottom - top) as u32,
+                    },
+                };
+                device.cmd_set_scissor(cmd, 0, &[scissor]);
+                device.cmd_bind_descriptor_sets(
+                    cmd, vk::PipelineBindPoint::GRAPHICS, h.layout, 0, &[*set], &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    h.layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    std::slice::from_raw_parts(
+                        (push as *const MaskPush).cast::<u8>(),
+                        std::mem::size_of::<MaskPush>(),
+                    ),
+                );
+                device.cmd_draw(cmd, 3, 1, 0, 0);
+            }
         }
     }
 }
@@ -2801,7 +2974,7 @@ impl OpaqueFdSlotTarget {
     }
 }
 
-/// Exportable DMA-BUF slot target backed by a linear DRM-format-modifier image.
+/// Exportable DMA-BUF slot target backed by a DRM-format-modifier image (preferring linear).
 pub struct DmabufSlotTarget {
     pub id: u64,
     pub width: u32,
@@ -2818,6 +2991,9 @@ pub struct DmabufSlotTarget {
     pub plane_offsets: [u64; 4],
     pub plane_strides: [u64; 4],
     pub fourcc: u32,
+    pub consumer_semaphore: vk::Semaphore,
+    pub needs_reacquire: bool,
+    pub pending_consumer_sync: Option<(AtSyncHandleKind, OwnedFd)>,
 }
 
 unsafe impl Send for DmabufSlotTarget {}
@@ -2825,6 +3001,11 @@ unsafe impl Sync for DmabufSlotTarget {}
 
 impl DmabufSlotTarget {
     pub unsafe fn destroy(&mut self, device: &Device) {
+        self.pending_consumer_sync = None;
+        if self.consumer_semaphore != vk::Semaphore::null() {
+            device.destroy_semaphore(self.consumer_semaphore, None);
+            self.consumer_semaphore = vk::Semaphore::null();
+        }
         if self.framebuffer != vk::Framebuffer::null() {
             device.destroy_framebuffer(self.framebuffer, None);
             self.framebuffer = vk::Framebuffer::null();
@@ -2998,6 +3179,52 @@ impl VulkanPipelineFoundation {
         self.render_layers_clipped(target, clear_color, backgrounds, full_background, runs, &[], clip)
     }
 
+    // The byte limit covers every batch and image, including direct exports.
+    fn validate_layer_payload(
+        &self,
+        width: u32,
+        height: u32,
+        runs: &[(&AtTextRun, &StoredGlyph)],
+        images: &[(&AtImageRun, &StoredImage)],
+    ) -> Result<(), AtResult> {
+        if runs.len() > MAX_GPU_MASKS_PER_FRAME || images.len() > MAX_GPU_IMAGES {
+            return Err(AtResult::InvalidArgument);
+        }
+        let mut bytes = 0usize;
+        for (run, glyph) in runs {
+            let count = (glyph.width as usize)
+                .checked_mul(glyph.height as usize)
+                .ok_or(AtResult::InvalidArgument)?;
+            if glyph.format != AtGlyphFormat::MonochromeMask
+                || count == 0
+                || count != glyph.data.len()
+                || glyph.width > i32::MAX as u32
+                || glyph.height > i32::MAX as u32
+                || i64::from(width) - i64::from(run.x) > i64::from(i32::MAX)
+                || i64::from(height) - i64::from(run.y) > i64::from(i32::MAX)
+            {
+                return Err(AtResult::InvalidArgument);
+            }
+            bytes = bytes
+                .checked_add(count.checked_next_multiple_of(4).ok_or(AtResult::InvalidArgument)?)
+                .ok_or(AtResult::InvalidArgument)?;
+            if bytes > MAX_GPU_MASK_BYTES {
+                return Err(AtResult::InvalidArgument);
+            }
+        }
+        let limit = self.max_storage_buffer_range() as usize;
+        for (run, image) in images {
+            if !image_gpu_eligible_dims(run, image, width, height, limit) {
+                return Err(AtResult::InvalidArgument);
+            }
+            bytes = bytes.checked_add(image.data.len()).ok_or(AtResult::InvalidArgument)?;
+            if bytes > MAX_GPU_MASK_BYTES {
+                return Err(AtResult::InvalidArgument);
+            }
+        }
+        Ok(())
+    }
+
     /// Draw prepared image placements around backgrounds and glyphs in a single Vulkan pass.
     pub fn render_layers_clipped(
         &self,
@@ -3018,12 +3245,8 @@ impl VulkanPipelineFoundation {
         {
             return Err(AtResult::InvalidArgument);
         }
-        if runs.len() > MAX_GPU_MASKS
-            || images.len() > MAX_GPU_IMAGES
-            || backgrounds
-                .len()
-                .saturating_sub(usize::from(full_background.is_some()))
-                > MAX_GPU_BG_RECTS
+        if backgrounds.len().saturating_sub(usize::from(full_background.is_some()))
+            > MAX_GPU_BG_RECTS
             || full_background.is_some_and(|index| {
                 backgrounds.get(index).is_none_or(|bg| {
                     bg.rect.x != 0
@@ -3050,38 +3273,7 @@ impl VulkanPipelineFoundation {
         {
             return Err(AtResult::InvalidArgument);
         }
-        let mut bytes = 0usize;
-        for (run, glyph) in runs {
-            let count = (glyph.width as usize)
-                .checked_mul(glyph.height as usize)
-                .ok_or(AtResult::InvalidArgument)?;
-            if glyph.format != AtGlyphFormat::MonochromeMask
-                || count == 0
-                || count != glyph.data.len()
-                || glyph.width > i32::MAX as u32
-                || glyph.height > i32::MAX as u32
-                || i64::from(target.width) - i64::from(run.x) > i64::from(i32::MAX)
-                || i64::from(target.height) - i64::from(run.y) > i64::from(i32::MAX)
-            {
-                return Err(AtResult::InvalidArgument);
-            }
-            bytes = bytes
-                .checked_add(count.checked_add(3).ok_or(AtResult::InvalidArgument)? & !3)
-                .ok_or(AtResult::InvalidArgument)?;
-            if bytes > MAX_GPU_MASK_BYTES {
-                return Err(AtResult::InvalidArgument);
-            }
-        }
-        let limit = self.max_storage_buffer_range() as usize;
-        for (run, image) in images {
-            if !image_gpu_eligible(run, image, target, limit) {
-                return Err(AtResult::InvalidArgument);
-            }
-            bytes = bytes.checked_add(image.data.len()).ok_or(AtResult::InvalidArgument)?;
-            if bytes > MAX_GPU_MASK_BYTES {
-                return Err(AtResult::InvalidArgument);
-            }
-        }
+        self.validate_layer_payload(target.width, target.height, runs, images)?;
         let mut background_draws = Vec::new();
         background_draws
             .try_reserve_exact(backgrounds.len())
@@ -3102,20 +3294,9 @@ impl VulkanPipelineFoundation {
                 )?));
             }
         }
-        let mut masks = Vec::new();
-        masks
-            .try_reserve_exact(runs.len())
-            .map_err(|_| AtResult::OutOfMemory)?;
-        for (run, glyph) in runs {
-            masks.push(MaskDraw::new(
-                &self.context,
-                self.render_pass,
-                run,
-                glyph,
-                clip,
-                target.pixel_format,
-            )?);
-        }
+        let mut masks = MaskDraw::glyph_batches(
+            &self.context, self.render_pass, runs, clip, target.pixel_format,
+        )?;
         let mut below_bg = Vec::new();
         let mut below_text = Vec::new();
         let mut above_text = Vec::new();
@@ -3143,7 +3324,7 @@ impl VulkanPipelineFoundation {
             target,
             self.render_pass,
             clear_color,
-            &mut masks,
+            masks.as_mut_slice(),
             &mut below_bg,
             &mut below_text,
             &mut above_text,
@@ -3412,33 +3593,59 @@ impl VulkanPipelineFoundation {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::SAMPLED;
-        let modifiers = [DRM_FORMAT_MOD_LINEAR];
-        let ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let mut drm_modifier_list = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
-            .drm_format_modifiers(&modifiers);
-        drm_modifier_list.p_next = &ext_img_info as *const _ as *const std::ffi::c_void;
-        let mut image_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(self.format)
-            .extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::LINEAR)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        image_info.p_next = &drm_modifier_list as *const _ as *const std::ffi::c_void;
+        let modifiers = discover_exportable_dmabuf_modifiers(
+            &self.context.instance,
+            self.context.physical_device,
+            self.format,
+        );
+        let candidate_batches = order_dmabuf_modifier_candidates(&modifiers);
+        if candidate_batches.is_empty() {
+            return Err(AtResult::Unsupported);
+        }
+        let mut image = None;
+        for batch in &candidate_batches {
+            let ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let mut drm_modifier_list =
+                vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(batch);
+            drm_modifier_list.p_next = &ext_img_info as *const _ as *const std::ffi::c_void;
+            let mut image_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(self.format)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            image_info.p_next = &drm_modifier_list as *const _ as *const std::ffi::c_void;
 
-        let image = unsafe { self.context.device.create_image(&image_info, None) }
-            .map_err(|_| AtResult::OutOfMemory)?;
+            if let Ok(img) = unsafe { self.context.device.create_image(&image_info, None) } {
+                image = Some(img);
+                break;
+            }
+        }
+        let image = image.ok_or(AtResult::OutOfMemory)?;
 
-        let mem_reqs = unsafe { self.context.device.get_image_memory_requirements(image) };
+        let mut mem_reqs2 = vk::MemoryRequirements2::default();
+        let mut dedicated_reqs = vk::MemoryDedicatedRequirements::default();
+        mem_reqs2.p_next = &mut dedicated_reqs as *mut _ as *mut std::ffi::c_void;
+        let mem_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+        unsafe {
+            self.context
+                .device
+                .get_image_memory_requirements2(&mem_info, &mut mem_reqs2);
+        }
+        let mem_reqs = mem_reqs2.memory_requirements;
+        let use_dedicated = self.context.requires_dedicated_allocation
+            || dedicated_reqs.requires_dedicated_allocation != 0
+            || dedicated_reqs.prefers_dedicated_allocation != 0;
         let mem_type_index = match self.context.find_memory_type(
             mem_reqs.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
@@ -3454,10 +3661,14 @@ impl VulkanPipelineFoundation {
 
         let mut export_alloc = vk::ExportMemoryAllocateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let alloc_info = vk::MemoryAllocateInfo::default()
+        let mut dedicated_alloc = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(mem_reqs.size)
             .memory_type_index(mem_type_index)
             .push_next(&mut export_alloc);
+        if use_dedicated {
+            alloc_info = alloc_info.push_next(&mut dedicated_alloc);
+        }
 
         let image_memory = match unsafe { self.context.device.allocate_memory(&alloc_info, None) } {
             Ok(m) => m,
@@ -3497,9 +3708,9 @@ impl VulkanPipelineFoundation {
             props.drm_format_modifier
         };
 
-        // Single-plane RGBA8/BGRA8 uses one DRM plane; query its subresource layout.
+        // Single-plane RGBA8/BGRA8 with DRM_FORMAT_MODIFIER_EXT queries MEMORY_PLANE_0_EXT.
         let subresource = vk::ImageSubresource::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .aspect_mask(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT)
             .mip_level(0)
             .array_layer(0);
         let plane_layout =
@@ -3547,14 +3758,29 @@ impl VulkanPipelineFoundation {
             }
         };
 
+        let consumer_semaphore = if self.context.ext_semaphore_fd.is_some() {
+            let sem_info = vk::SemaphoreCreateInfo::default();
+            match unsafe { self.context.device.create_semaphore(&sem_info, None) } {
+                Ok(s) => s,
+                Err(_) => {
+                    unsafe {
+                        self.context.device.destroy_framebuffer(framebuffer, None);
+                        self.context.device.destroy_image_view(image_view, None);
+                        self.context.device.destroy_image(image, None);
+                        self.context.device.free_memory(image_memory, None);
+                    }
+                    return Err(AtResult::OutOfMemory);
+                }
+            }
+        } else {
+            vk::Semaphore::null()
+        };
+
         let id = self.context.next_target_id.fetch_add(1, Ordering::Relaxed);
         self.context
             .device_bytes_allocated
             .fetch_add(mem_reqs.size, Ordering::Relaxed);
-        let fourcc = match self.pixel_format {
-            AtPixelFormat::Bgra8 => DRM_FORMAT_BGRA8888,
-            _ => DRM_FORMAT_RGBA8888,
-        };
+        let fourcc = pixel_format_to_drm_fourcc(self.pixel_format)?;
 
         Ok(DmabufSlotTarget {
             id,
@@ -3572,6 +3798,9 @@ impl VulkanPipelineFoundation {
             plane_offsets: [plane_layout.offset, 0, 0, 0],
             plane_strides: [plane_layout.row_pitch, 0, 0, 0],
             fourcc,
+            consumer_semaphore,
+            needs_reacquire: false,
+            pending_consumer_sync: None,
         })
     }
 
@@ -3612,6 +3841,55 @@ impl VulkanPipelineFoundation {
         dup_fd_cloexec(std::os::fd::AsRawFd::as_raw_fd(&owned))
     }
 
+    fn import_consumer_sync_semaphore(
+        &self,
+        pending_sync: Option<(AtSyncHandleKind, OwnedFd)>,
+        consumer_semaphore: vk::Semaphore,
+        cmd: vk::CommandBuffer,
+    ) -> Result<(Vec<vk::Semaphore>, Vec<vk::PipelineStageFlags>), AtResult> {
+        let mut wait_semaphores = Vec::new();
+        let mut wait_stages = Vec::new();
+        if let Some((sync_kind, sync_fd)) = pending_sync {
+            let handle_type = match sync_kind {
+                AtSyncHandleKind::OpaqueBinarySemaphoreFd => {
+                    Some(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)
+                }
+                AtSyncHandleKind::SyncFileFd => {
+                    Some(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                }
+                _ => None,
+            };
+            if let (Some(handle_type), Some(ext_sem)) =
+                (handle_type, self.context.ext_semaphore_fd.as_ref())
+            {
+                if consumer_semaphore != vk::Semaphore::null() {
+                    let raw_fd = sync_fd.into_raw_fd();
+                    let import_info = vk::ImportSemaphoreFdInfoKHR::default()
+                        .semaphore(consumer_semaphore)
+                        .handle_type(handle_type)
+                        .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                        .fd(raw_fd);
+                    if unsafe { ext_sem.import_semaphore_fd(&import_info) }.is_err() {
+                        let _ = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                        unsafe {
+                            self.context
+                                .device
+                                .free_command_buffers(self.context.command_pool, &[cmd]);
+                        }
+                        return Err(AtResult::DeviceLost);
+                    }
+                    wait_semaphores.push(consumer_semaphore);
+                    wait_stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+                } else {
+                    drop(sync_fd);
+                }
+            } else {
+                drop(sync_fd);
+            }
+        }
+        Ok((wait_semaphores, wait_stages))
+    }
+
     pub fn render_to_opaque_fd_slot(
         &self,
         slot: &mut OpaqueFdSlotTarget,
@@ -3622,6 +3900,7 @@ impl VulkanPipelineFoundation {
         images: &[(&AtImageRun, &StoredImage)],
         clip: AtRect,
     ) -> Result<Option<OwnedFd>, AtResult> {
+        self.validate_layer_payload(slot.width, slot.height, runs, images)?;
         self.context.reap_submissions();
         if self.context.is_accelerated_halted() {
             return Err(AtResult::DeviceLost);
@@ -3658,20 +3937,9 @@ impl VulkanPipelineFoundation {
                 )?));
             }
         }
-        let mut masks = Vec::new();
-        masks
-            .try_reserve_exact(runs.len())
-            .map_err(|_| AtResult::OutOfMemory)?;
-        for (run, glyph) in runs {
-            masks.push(MaskDraw::new(
-                &self.context,
-                self.external_render_pass,
-                run,
-                glyph,
-                clip,
-                slot.pixel_format,
-            )?);
-        }
+        let mut masks = MaskDraw::glyph_batches(
+            &self.context, self.external_render_pass, runs, clip, slot.pixel_format,
+        )?;
         let mut below_bg = Vec::new();
         let mut below_text = Vec::new();
         let mut above_text = Vec::new();
@@ -3852,43 +4120,11 @@ impl VulkanPipelineFoundation {
             }
         }
 
-        let mut wait_semaphores = Vec::new();
-        let mut wait_stages = Vec::new();
-        if let Some((sync_kind, sync_fd)) = slot.pending_consumer_sync.take() {
-            let handle_type = match sync_kind {
-                AtSyncHandleKind::OpaqueBinarySemaphoreFd => {
-                    Some(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)
-                }
-                AtSyncHandleKind::SyncFileFd => {
-                    Some(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
-                }
-                _ => None,
-            };
-            match handle_type {
-                Some(handle_type) => {
-                    let raw_fd = sync_fd.into_raw_fd();
-                    let import_info = vk::ImportSemaphoreFdInfoKHR::default()
-                        .semaphore(slot.consumer_semaphore)
-                        .handle_type(handle_type)
-                        .flags(vk::SemaphoreImportFlags::TEMPORARY)
-                        .fd(raw_fd);
-                    if unsafe { ext_sem.import_semaphore_fd(&import_info) }.is_err() {
-                        let _ = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-                        unsafe {
-                            self.context
-                                .device
-                                .free_command_buffers(self.context.command_pool, &[cmd]);
-                        }
-                        return Err(AtResult::DeviceLost);
-                    }
-                    wait_semaphores.push(slot.consumer_semaphore);
-                    wait_stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
-                }
-                None => {
-                    drop(sync_fd);
-                }
-            }
-        }
+        let (wait_semaphores, wait_stages) = self.import_consumer_sync_semaphore(
+            slot.pending_consumer_sync.take(),
+            slot.consumer_semaphore,
+            cmd,
+        )?;
 
         let fence = match unsafe {
             self.context
@@ -4154,6 +4390,7 @@ impl VulkanPipelineFoundation {
         images: &[(&AtImageRun, &StoredImage)],
         clip: AtRect,
     ) -> Result<(), AtResult> {
+        self.validate_layer_payload(slot.width, slot.height, runs, images)?;
         self.context.reap_submissions();
         if self.context.is_accelerated_halted() {
             return Err(AtResult::DeviceLost);
@@ -4187,20 +4424,9 @@ impl VulkanPipelineFoundation {
                 )?));
             }
         }
-        let mut masks = Vec::new();
-        masks
-            .try_reserve_exact(runs.len())
-            .map_err(|_| AtResult::OutOfMemory)?;
-        for (run, glyph) in runs {
-            masks.push(MaskDraw::new(
-                &self.context,
-                self.external_render_pass,
-                run,
-                glyph,
-                clip,
-                slot.pixel_format,
-            )?);
-        }
+        let mut masks = MaskDraw::glyph_batches(
+            &self.context, self.external_render_pass, runs, clip, slot.pixel_format,
+        )?;
         let mut below_bg = Vec::new();
         let mut below_text = Vec::new();
         let mut above_text = Vec::new();
@@ -4249,6 +4475,33 @@ impl VulkanPipelineFoundation {
         }
 
         unsafe {
+            if slot.needs_reacquire {
+                let acquire_barrier = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                    .dst_queue_family_index(self.context.queue_family_index)
+                    .image(slot.image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                self.context.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[acquire_barrier],
+                );
+            }
+
             let clear_val = clear_color_from_u32(clear_color, slot.pixel_format);
             let clear_values = [vk::ClearValue { color: clear_val }];
             let rp_begin = vk::RenderPassBeginInfo::default()
@@ -4354,6 +4607,12 @@ impl VulkanPipelineFoundation {
             }
         }
 
+        let (wait_semaphores, wait_stages) = self.import_consumer_sync_semaphore(
+            slot.pending_consumer_sync.take(),
+            slot.consumer_semaphore,
+            cmd,
+        )?;
+
         let fence = match unsafe {
             self.context
                 .device
@@ -4386,7 +4645,10 @@ impl VulkanPipelineFoundation {
         }
 
         let cmds = [cmd];
-        let submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
+        let submit_info = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(&cmds);
         let submit_res = unsafe {
             self.context
                 .device
@@ -4477,6 +4739,7 @@ impl VulkanPipelineFoundation {
         self.context
             .gpu_copy_bytes
             .fetch_add(draw_bytes, Ordering::Relaxed);
+        slot.needs_reacquire = true;
         Ok(())
     }
 
@@ -4500,11 +4763,16 @@ impl VulkanPipelineFoundation {
                     slot.image_view,
                     slot.framebuffer,
                 ));
+                if slot.consumer_semaphore != vk::Semaphore::null() {
+                    batch.extra_semaphores.push(slot.consumer_semaphore);
+                }
                 batch.bytes = batch.bytes.saturating_add(slot.allocation_size);
                 slot.image = vk::Image::null();
                 slot.image_memory = vk::DeviceMemory::null();
                 slot.image_view = vk::ImageView::null();
                 slot.framebuffer = vk::Framebuffer::null();
+                slot.consumer_semaphore = vk::Semaphore::null();
+                slot.pending_consumer_sync = None;
                 true
             } else if let Some(batch) = state
                 .quarantine
@@ -4519,6 +4787,9 @@ impl VulkanPipelineFoundation {
                     slot.image_view,
                     slot.framebuffer,
                 ));
+                if slot.consumer_semaphore != vk::Semaphore::null() {
+                    batch.extra_semaphores.push(slot.consumer_semaphore);
+                }
                 batch.bytes = batch.bytes.saturating_add(slot.allocation_size);
                 state.quarantine.quarantined_bytes = state
                     .quarantine
@@ -4528,6 +4799,8 @@ impl VulkanPipelineFoundation {
                 slot.image_memory = vk::DeviceMemory::null();
                 slot.image_view = vk::ImageView::null();
                 slot.framebuffer = vk::Framebuffer::null();
+                slot.consumer_semaphore = vk::Semaphore::null();
+                slot.pending_consumer_sync = None;
                 true
             } else {
                 false

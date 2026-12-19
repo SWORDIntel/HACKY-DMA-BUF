@@ -1,0 +1,46 @@
+diff --git a/src/renderer.zig b/src/renderer.zig
+--- a/src/renderer.zig
++++ b/src/renderer.zig
+@@ -114,7 +114,7 @@
+             .opengl => return initOpengl(alloc, self, options, strict),
+ 
+             .vulkan => {
+-                if (probeVulkanAvailable(options)) {
++                if (probeVulkanAvailable(options, false)) {
+                     self.* = .{ .arxant = try Arxant.Device.init(alloc, options) };
+                     return self;
+                 }
+@@ -129,7 +129,9 @@
+                 // OpenGL renderer even when Vulkan is available.
+                 if (options.prefer_opengl and options.display != null)
+                     return initOpengl(alloc, self, options, strict);
+-                if (probeVulkanAvailable(options)) {
++                // Do not auto-select Vulkan when it would fall back to CPU
++                // memory copies instead of a negotiated zero-copy transport.
++                if (probeVulkanAvailable(options, true)) {
+                     self.* = .{ .arxant = try Arxant.Device.init(alloc, options) };
+                     return self;
+                 }
+@@ -170,7 +172,7 @@
+     /// Probe whether the ARXANT renderer can establish a Vulkan content
+     /// backend, using a throwaway renderer so the real device keeps its own
+     /// lifecycle and route negotiation.
+-    fn probeVulkanAvailable(options: Arxant.Device.Options) bool {
++    fn probeVulkanAvailable(options: Arxant.Device.Options, require_zero_copy: bool) bool {
+         const desc: arxant_abi.RendererDesc = .{};
+         var renderer_ptr: *arxant_abi.Renderer = undefined;
+         if (arxant_abi.at_renderer_create(&desc, &renderer_ptr) != .success) return false;
+@@ -181,7 +183,12 @@
+             if (options.gl_probe) |*value| value else null;
+         if (arxant_abi.at_renderer_query_capabilities(renderer_ptr, probe, &caps) != .success)
+             return false;
+-        return caps.vulkan_available != 0;
++        if (caps.vulkan_available == 0 or
++            caps.selected_content_backend != @intFromEnum(arxant_abi.ContentBackend.vulkan))
++            return false;
++        if (!require_zero_copy) return true;
++        return caps.selected_transport == @intFromEnum(arxant_abi.TransportKind.dmabuf) or
++            caps.selected_transport == @intFromEnum(arxant_abi.TransportKind.opaque_fd_gl);
+     }
+ };
+ 

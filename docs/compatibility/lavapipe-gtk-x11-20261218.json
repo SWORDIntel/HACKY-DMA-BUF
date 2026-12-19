@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "lavapipe-gtk-x11-20261218",
+  "date": "2026-12-18",
+  "gpu": "CPU Vulkan (llvmpipe, LLVM 19.1.7, 256 bits)",
+  "driver": "Mesa Lavapipe on Linux 7.0.14-33-pve",
+  "session": "x11",
+  "compositor": "unknown",
+  "consumer": "GTK 4.18.6",
+  "transport": "dmabuf",
+  "scope": "gtk-handoff",
+  "outcome": "pass",
+  "evidence": [
+    "docs/compatibility/2026-12-18-post-reboot-handoff.md (4/4 hardened-harness runs, production B09-B13 DMA-BUF import: 3-slot pool reuse, 79x53 resize generation, zero-readback, px0=0x112233ff)"
+  ],
+  "notes": "Production renderer slot lifecycle (not a one-shot probe): Vulkan exports a DMA-BUF per slot with a negotiated fourcc/modifier and GTK imports it via GdkDmabufTextureBuilder, with bounded 3-slot pool reuse, resize-generation handoff, zero CPU readback and runtime memory fallback all exercised. CPU Vulkan producer evidence, not physical-GPU export, native NVIDIA DMA-BUF, Wayland, full Ghostty launch or direct scanout."
+}

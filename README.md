@@ -36,11 +36,11 @@ Scope and provenance are tracked separately in
 Negotiate once per surface against the live GPU and consumer GL context, then verify per frame:
 
 1. **`DMA-BUF` (`AT_FRAME_KIND_DMABUF` -> `GdkDmabufTextureBuilder`)**
-   - Used when Vulkan exposes `VK_EXT_external_memory_dma_buf` +
-     `VK_EXT_image_drm_format_modifier` and `vkGetPhysicalDeviceImageFormatProperties2` confirms
-     exportable linear/modifier tiling.
-   - Producer exports plane FDs (`vkGetMemoryFdKHR`), modifier, offsets, and row strides; GTK4
-     imports directly via `GdkDmabufTextureBuilder`.
+   - Requires `VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier`.
+     Vulkan enumerates single-plane modifiers and checks each candidate's exportability for
+     the requested format and image usage before allocating a modifier-tiled image.
+   - The producer exports the selected modifier, fourcc, plane FD, offset and stride. GTK4
+     imports via `GdkDmabufTextureBuilder` only where the consumer accepts the tuple.
 2. **`OPAQUE_FD_GL` (`AT_FRAME_KIND_OPAQUE_FD_GL` -> `GdkGLTextureBuilder`)**
    - Used when DMA-BUF is unavailable, provided Vulkan exposes `VK_KHR_external_memory_fd` +
      `VK_KHR_external_semaphore_fd` **and** the consumer `GdkGLContext` exposes
@@ -119,7 +119,8 @@ Any team reusing this pattern on Linux/GTK4 should keep these verified invariant
    - `Surface::new_for_renderer` computes the ACTIVE transport from physical-device capability
      flags first and, when the active transport is memory-only AND `is_nvidia_device()`, skips
      pipeline creation entirely (host composition) — verified by
-     `test_nvidia_memory_transport_demotes_to_host_composition` (52 Rust tests). Zero-copy
+     `test_nvidia_memory_transport_demotes_to_host_composition` (58 Rust tests, 1 manual GPU
+     benchmark ignored). Zero-copy
      transports (opaque-FD / DMA-BUF) on NVIDIA are unaffected, and `preferred_device` pins a
      GPU back in.
 9. **Compositors may stall frame pacing; never assume prompt lease release.**
@@ -137,12 +138,14 @@ Any team reusing this pattern on Linux/GTK4 should keep these verified invariant
   `include/arxant_renderer.h` + Zig mirror `arxant_renderer.zig`), including:
   - `src/{abi,lib,surface,vulkan}.rs`, `src/shaders/`
   - `tests/gtk_x11_handoff.c` (`B09`–`B13` multi-frame, coalescing, resize, multi-surface,
-    fallback), `tests/test_c_abi.c`, and 49 Rust unit/ABI/resource/thread/Vulkan tests
+    fallback, plus production DMA-BUF import via `GdkDmabufTextureBuilder`), `tests/test_c_abi.c`,
+    and 58 Rust unit/ABI/resource/thread/Vulkan tests (1 manual GPU benchmark ignored)
 - `vendor/rio/` (`desktop/vendor/rio/`): Pinned Rio/Sugarloaf workspace referenced by
   `renderer/Cargo.toml` (`../vendor/rio/sugarloaf`) so `renderer/` builds offline standalone.
 - `ghostty-bridge/`:
-  - `patches/`: `0001-arxant-renderer.patch`, `0002-arxant-host-control.patch`, `PATCHSET.json`,
-    and `README.md`
+  - [`patches/`](ghostty-bridge/patches/README.md): renderer, host-control, negotiated-transport,
+    DMA-BUF retry, GL-context restore, frame-telemetry, error-free downgrade and zero-copy-route
+    patches plus the hash manifest (8 patches).
   - `changed-zig-sources/`: Materialized Ghostty Zig renderer & GTK consumer sources
     (`Arxant.zig`, `arxant/*`, `renderer.zig`, `generic.zig`, `image.zig`, `cell.zig`,
     `Overlay.zig`, `Dmabuf.zig`, `render_surface.zig`, `surface.zig`, `application.zig`,
@@ -179,8 +182,8 @@ cc -std=c11 -Wall -Wextra -Werror probes/at02-nvidia-opaque-gl.c \
   evidence-scoped results, not a vendor support guarantee.
 - [Expansion roadmap](docs/ROADMAP.md) — compositor acceptance, typed
   negotiation telemetry, portability to new consumers and benchmarking.
-- [Recorded hardware observations](docs/compatibility/) — currently the
-  dated GTX 750 GTK/X11 handoff only.
+- [Recorded observations](docs/compatibility/) — GTX 750 and Lavapipe GTK/X11
+  handoffs and the pre-reboot driver baseline, with separate scopes.
 
 The standard-library-only matrix tool turns independently contributed
 evidence records into a deterministic, reviewable table:
@@ -196,7 +199,5 @@ contributed evidence. Add separate records for separately verified capability,
 GTK handoff, full application and compositor scopes. Do not turn successful
 X11 results into inferred Wayland/other-compositor compatibility.
 
-The existing GPU renderer, C ABI, Ghostty downstream patchset and pinned
-upstream inputs are intentionally unchanged by the portability-documentation
-and evidence-recorder addition. The full integrated terminal acceptance gate
-remains open.
+The [ARXANT interop updates](renderer/README.md#arxant-interop-updates) preserve
+both the C ABI and the pinned Ghostty base. Full terminal acceptance remains open.

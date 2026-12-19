@@ -5,7 +5,8 @@
 use crate::abi::*;
 use crate::vulkan::{
     image_gpu_eligible, DmabufSlotTarget, OffscreenTarget, OpaqueFdSlotTarget, VulkanContext,
-    VulkanPipelineFoundation, MAX_GPU_BG_RECTS, MAX_GPU_IMAGES, MAX_GPU_MASKS, MAX_GPU_MASK_BYTES,
+    VulkanPipelineFoundation, MAX_GPU_BG_RECTS, MAX_GPU_IMAGES, MAX_GPU_MASKS_PER_FRAME,
+    MAX_GPU_MASK_BYTES,
 };
 use ash::vk;
 use std::collections::{HashMap, VecDeque};
@@ -154,6 +155,7 @@ pub struct SurfacePoolState {
     pub host_bytes_allocated: u64,
     pub device_bytes_allocated: u64,
     pub old_generation_bytes_retained: u64,
+    pub live_lease_ids: Vec<u64>,
     pub destroyed: bool,
 }
 
@@ -166,6 +168,12 @@ impl SurfacePoolState {
                 | AtSlotState::GdkLeased
                 | AtSlotState::ConsumerRetiring
         )
+    }
+
+    fn release_lease_id(&mut self, lease_id: u64) {
+        if let Some(pos) = self.live_lease_ids.iter().position(|id| *id == lease_id) {
+            self.live_lease_ids.swap_remove(pos);
+        }
     }
 
     fn slot_mut_matching(
@@ -213,11 +221,36 @@ pub struct Surface {
     pub vulkan_pipeline: Option<VulkanPipelineFoundation>,
     pub vulkan_target: Option<OffscreenTarget>,
     pub opaque_fd_targets: [Option<OpaqueFdSlotTarget>; DEFAULT_MAX_BUFFER_POOL],
-    pub retired_opaque_targets: Vec<OpaqueFdSlotTarget>,
+    pub retired_opaque_targets: Vec<(u64, OpaqueFdSlotTarget)>,
     pub dmabuf_targets: [Option<DmabufSlotTarget>; DEFAULT_MAX_BUFFER_POOL],
-    pub retired_dmabuf_targets: Vec<DmabufSlotTarget>,
+    pub retired_dmabuf_targets: Vec<(u64, DmabufSlotTarget)>,
+    pub retired_pipelines: Vec<VulkanPipelineFoundation>,
     pub resources: Arc<RwLock<ResourceStore>>,
+    pub shared_route_policy: Option<Arc<RwLock<AtRoutePolicy>>>,
+    pub last_observed_policy: Option<AtRoutePolicy>,
     pending_producer_syncs: [Option<OwnedFd>; DEFAULT_MAX_BUFFER_POOL],
+}
+
+fn take_slot_pending_consumer_sync(
+    pool: &Mutex<SurfacePoolState>,
+    accounting: &RendererAccounting,
+    slot: usize,
+) -> Option<(AtSyncHandleKind, OwnedFd)> {
+    let sync = {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.slots.get_mut(slot)?.pending_consumer_sync.take()?
+    };
+    let fd = sync.sync_fd?;
+    accounting.open_fds.fetch_sub(1, Ordering::Relaxed);
+    {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.open_fds = guard.open_fds.saturating_sub(1);
+    }
+    if sync.cancelled {
+        None
+    } else {
+        Some((sync.sync_kind, fd))
+    }
 }
 
 fn frame_size(extent: AtExtent) -> Result<usize, AtResult> {
@@ -407,6 +440,7 @@ impl Surface {
             host_bytes_allocated: 0,
             device_bytes_allocated: target_device_bytes,
             old_generation_bytes_retained: 0,
+            live_lease_ids: Vec::new(),
             destroyed: false,
         }));
 
@@ -435,9 +469,191 @@ impl Surface {
             retired_opaque_targets: Vec::new(),
             dmabuf_targets: [None, None, None],
             retired_dmabuf_targets: Vec::new(),
+            retired_pipelines: Vec::new(),
             resources,
+            shared_route_policy: None,
+            last_observed_policy: None,
             pending_producer_syncs: [None, None, None],
         })
+    }
+
+    pub fn attach_shared_route_policy(&mut self, policy: Arc<RwLock<AtRoutePolicy>>) {
+        let current = *policy.read().unwrap_or_else(|e| e.into_inner());
+        self.last_observed_policy = Some(current);
+        self.shared_route_policy = Some(policy);
+    }
+
+    /// Synchronize surface transport/backend state when the parent renderer's route
+    /// policy changes (for example, late consumer-import downgrade to memory frames).
+    pub fn sync_route_policy(&mut self) {
+        let Some(policy_lock) = self.shared_route_policy.as_ref() else {
+            return;
+        };
+        let policy = *policy_lock.read().unwrap_or_else(|e| e.into_inner());
+        if self.last_observed_policy == Some(policy) {
+            return;
+        }
+        self.last_observed_policy = Some(policy);
+
+        let forces_opengl = policy.mode == AtRouteMode::OpenGl as u32
+            || policy.content_backend == AtContentBackend::OpenGl as u32;
+        let disallows_gpu_transport = forces_opengl
+            || policy.preferred_transport == AtTransportKind::Memory as u32
+            || policy.gtk_renderer == AtGtkRendererKind::Cairo as u32;
+
+        if disallows_gpu_transport {
+            let allow_downgrade = policy.strict_no_transport_fallback == 0
+                || policy.preferred_transport == AtTransportKind::Memory as u32
+                || forces_opengl;
+            if allow_downgrade {
+                self.use_dmabuf = false;
+                self.use_opaque_fd = false;
+                if policy.strict_no_transport_fallback == 0 {
+                    self.require_dmabuf = false;
+                    self.require_opaque_fd = false;
+                    self.strict_no_transport_fallback = false;
+                }
+                self.evict_non_memory_ready_slots();
+            }
+            if forces_opengl {
+                self.retire_all_vulkan_resources();
+            }
+        } else if policy.preferred_transport == AtTransportKind::OpaqueFdGl as u32 {
+            self.use_dmabuf = false;
+            self.require_dmabuf = false;
+            self.evict_non_memory_ready_slots();
+        }
+    }
+
+    fn evict_non_memory_ready_slots(&mut self) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retained = VecDeque::new();
+        let mut dropped = 0u32;
+        let mut freed_fds = 0u32;
+        while let Some(idx) = pool.ready_queue.pop_front() {
+            let needs_evict = pool.slots.get(idx).is_some_and(|s| {
+                s.state == AtSlotState::ProducerReady
+                    && s.memory_data.is_none()
+                    && ((s.rendered_via_dmabuf && !self.use_dmabuf)
+                        || (s.rendered_via_opaque_fd && !self.use_opaque_fd))
+            });
+            if needs_evict {
+                let s = &mut pool.slots[idx];
+                s.damage_rects.clear();
+                s.full_damage = false;
+                s.rendered_via_dmabuf = false;
+                s.rendered_via_opaque_fd = false;
+                let _ = validate_slot_transition(s.state, AtSlotState::Free).map(|st| s.state = st);
+                if self.pending_producer_syncs[idx].take().is_some() {
+                    freed_fds = freed_fds.saturating_add(1);
+                }
+                dropped = dropped.saturating_add(1);
+            } else {
+                retained.push_back(idx);
+            }
+        }
+        pool.ready_queue = retained;
+        pool.dropped_frames = pool.dropped_frames.saturating_add(dropped);
+        pool.open_fds = pool.open_fds.saturating_sub(freed_fds);
+        if freed_fds > 0 {
+            self.accounting.open_fds.fetch_sub(freed_fds, Ordering::Relaxed);
+        }
+    }
+
+    fn retire_all_vulkan_resources(&mut self) {
+        let Some(pipeline) = self.vulkan_pipeline.take() else {
+            return;
+        };
+        let mut old_target_bytes = 0u64;
+        if let Some(mut target) = self.vulkan_target.take() {
+            old_target_bytes = target.device_alloc_bytes;
+            pipeline.destroy_target(&mut target);
+        }
+        let mut released_device_bytes = 0u64;
+        let mut freed_fds = 0u32;
+
+        for idx in 0..self.opaque_fd_targets.len() {
+            if let Some(mut slot_target) = self.opaque_fd_targets[idx].take() {
+                let (is_leased, lease_id) = {
+                    let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.slots
+                        .get(idx)
+                        .map_or((false, 0), |s| (SurfacePoolState::is_leased_state(s.state), s.lease_id))
+                };
+                if is_leased {
+                    self.retired_opaque_targets.push((lease_id, slot_target));
+                } else {
+                    released_device_bytes = released_device_bytes.saturating_add(slot_target.allocation_size);
+                    pipeline.destroy_opaque_fd_slot_target(&mut slot_target);
+                }
+            }
+            if self.pending_producer_syncs[idx].take().is_some() {
+                freed_fds = freed_fds.saturating_add(1);
+            }
+        }
+        for idx in 0..self.dmabuf_targets.len() {
+            if let Some(mut slot_target) = self.dmabuf_targets[idx].take() {
+                let (is_leased, lease_id) = {
+                    let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.slots
+                        .get(idx)
+                        .map_or((false, 0), |s| (SurfacePoolState::is_leased_state(s.state), s.lease_id))
+                };
+                if is_leased {
+                    self.retired_dmabuf_targets.push((lease_id, slot_target));
+                } else {
+                    released_device_bytes = released_device_bytes.saturating_add(slot_target.allocation_size);
+                    pipeline.destroy_dmabuf_slot_target(&mut slot_target);
+                }
+            }
+        }
+        {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in &mut pool.slots {
+                if !SurfacePoolState::is_leased_state(slot.state) {
+                    slot.device_bytes = 0;
+                    if let Some(mut sync) = slot.pending_consumer_sync.take() {
+                        if sync.sync_fd.take().is_some() {
+                            freed_fds = freed_fds.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            pool.device_bytes_allocated = pool
+                .device_bytes_allocated
+                .saturating_sub(old_target_bytes)
+                .saturating_sub(released_device_bytes);
+            pool.open_fds = pool.open_fds.saturating_sub(freed_fds);
+            if freed_fds > 0 {
+                self.accounting.open_fds.fetch_sub(freed_fds, Ordering::Relaxed);
+            }
+        }
+        if !self.retired_opaque_targets.is_empty() || !self.retired_dmabuf_targets.is_empty() {
+            self.retired_pipelines.push(pipeline);
+        }
+        self.reclaim_retired_targets();
+    }
+
+    fn fallback_to_host_on_device_loss(&mut self) -> Result<(), AtResult> {
+        if self.require_vulkan
+            || self.strict_no_backend_fallback
+            || self.require_dmabuf
+            || self.require_opaque_fd
+            || (self.strict_no_transport_fallback && (self.use_dmabuf || self.use_opaque_fd))
+        {
+            return Err(AtResult::DeviceLost);
+        }
+        self.use_dmabuf = false;
+        self.use_opaque_fd = false;
+        self.evict_non_memory_ready_slots();
+        self.retire_all_vulkan_resources();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in &mut pool.slots {
+            if slot.state == AtSlotState::Quarantined {
+                let _ = validate_slot_transition(slot.state, AtSlotState::Free).map(|st| slot.state = st);
+            }
+        }
+        Ok(())
     }
 
     pub fn resize(&mut self, extent: &AtExtent) -> Result<(), AtResult> {
@@ -445,6 +661,7 @@ impl Surface {
         if self.extent == *extent {
             return Ok(());
         }
+        self.reclaim_retired_targets();
 
         let next_generation = self.resize_generation + 1;
         let new_target = match &self.vulkan_pipeline {
@@ -464,31 +681,35 @@ impl Surface {
 
         for idx in 0..self.opaque_fd_targets.len() {
             if let Some(slot_target) = self.opaque_fd_targets[idx].take() {
-                let is_leased = {
+                let (is_leased, lease_id) = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                     pool.slots
                         .get(idx)
-                        .is_some_and(|s| SurfacePoolState::is_leased_state(s.state))
+                        .map_or((false, 0), |s| (SurfacePoolState::is_leased_state(s.state), s.lease_id))
                 };
                 if is_leased {
-                    self.retired_opaque_targets.push(slot_target);
+                    self.retired_opaque_targets.push((lease_id, slot_target));
                 } else if let Some(pipeline) = &self.vulkan_pipeline {
                     let mut t = slot_target;
                     pipeline.destroy_opaque_fd_slot_target(&mut t);
                 }
             }
-            self.pending_producer_syncs[idx] = None;
+            if self.pending_producer_syncs[idx].take().is_some() {
+                let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.open_fds = pool.open_fds.saturating_sub(1);
+                self.accounting.open_fds.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         for idx in 0..self.dmabuf_targets.len() {
             if let Some(slot_target) = self.dmabuf_targets[idx].take() {
-                let is_leased = {
+                let (is_leased, lease_id) = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                     pool.slots
                         .get(idx)
-                        .is_some_and(|s| SurfacePoolState::is_leased_state(s.state))
+                        .map_or((false, 0), |s| (SurfacePoolState::is_leased_state(s.state), s.lease_id))
                 };
                 if is_leased {
-                    self.retired_dmabuf_targets.push(slot_target);
+                    self.retired_dmabuf_targets.push((lease_id, slot_target));
                 } else if let Some(pipeline) = &self.vulkan_pipeline {
                     let mut t = slot_target;
                     pipeline.destroy_dmabuf_slot_target(&mut t);
@@ -575,31 +796,42 @@ impl Surface {
         Ok(())
     }
 
-    fn reclaim_retired_opaque_targets(&mut self) {
-        let active_leases = {
+    fn reclaim_retired_targets(&mut self) {
+        let live_leases = {
             let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            pool.active_leases
+            pool.live_lease_ids.clone()
         };
-        if active_leases == 0 {
-            if !self.retired_opaque_targets.is_empty() {
-                if let Some(pipeline) = &self.vulkan_pipeline {
-                    for mut target in self.retired_opaque_targets.drain(..) {
-                        pipeline.destroy_opaque_fd_slot_target(&mut target);
-                    }
+        let pipeline_ref = self.vulkan_pipeline.as_ref().or_else(|| self.retired_pipelines.first());
+        if let Some(pipeline) = pipeline_ref {
+            let mut idx = 0;
+            while idx < self.retired_opaque_targets.len() {
+                let (lease_id, _) = &self.retired_opaque_targets[idx];
+                if !live_leases.contains(lease_id) {
+                    let (_, mut target) = self.retired_opaque_targets.swap_remove(idx);
+                    pipeline.destroy_opaque_fd_slot_target(&mut target);
+                } else {
+                    idx += 1;
                 }
             }
-            if !self.retired_dmabuf_targets.is_empty() {
-                if let Some(pipeline) = &self.vulkan_pipeline {
-                    for mut target in self.retired_dmabuf_targets.drain(..) {
-                        pipeline.destroy_dmabuf_slot_target(&mut target);
-                    }
+            let mut idx = 0;
+            while idx < self.retired_dmabuf_targets.len() {
+                let (lease_id, _) = &self.retired_dmabuf_targets[idx];
+                if !live_leases.contains(lease_id) {
+                    let (_, mut target) = self.retired_dmabuf_targets.swap_remove(idx);
+                    pipeline.destroy_dmabuf_slot_target(&mut target);
+                } else {
+                    idx += 1;
                 }
             }
+        }
+        if self.retired_opaque_targets.is_empty() && self.retired_dmabuf_targets.is_empty() {
+            self.retired_pipelines.clear();
         }
     }
 
     pub fn submit(&mut self, batch: &AtDrawBatch) -> Result<(), AtResult> {
-        self.reclaim_retired_opaque_targets();
+        self.sync_route_policy();
+        self.reclaim_retired_targets();
 
         if (batch.bg_rect_count > 0 && batch.bg_rects.is_null())
             || (batch.text_run_count > 0 && batch.text_runs.is_null())
@@ -616,17 +848,12 @@ impl Surface {
             return Err(AtResult::InvalidArgument);
         }
 
-        if let Some(pipeline) = &self.vulkan_pipeline {
-            if pipeline.context.is_accelerated_halted() {
-                if self.require_vulkan || self.strict_no_backend_fallback || self.require_opaque_fd {
-                    return Err(AtResult::DeviceLost);
-                }
-                if let Some(mut target) = self.vulkan_target.take() {
-                    pipeline.destroy_target(&mut target);
-                }
-                self.vulkan_pipeline = None;
-                self.use_opaque_fd = false;
-            }
+        if self
+            .vulkan_pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.context.is_accelerated_halted())
+        {
+            self.fallback_to_host_on_device_loss()?;
         }
 
         let mailbox_coalesce = (self.flags & AT_SURFACE_FLAG_MAILBOX_COALESCE) != 0;
@@ -726,7 +953,8 @@ impl Surface {
         });
         let clear_color = full_background.map_or(0, |index| bg_rects[index].color_rgba);
         let clip = effective_clip(self.extent, batch.clip_rect);
-        let resources = self.resources.read().unwrap_or_else(|e| e.into_inner());
+        let resources_arc = Arc::clone(&self.resources);
+        let resources = resources_arc.read().unwrap_or_else(|e| e.into_inner());
         let mut gpu_glyphs = Vec::new();
         let mut gpu_images = Vec::new();
         let mut gpu_eligible = bg_rects
@@ -751,7 +979,7 @@ impl Surface {
             })
             && image_runs.len() <= MAX_GPU_IMAGES
             && (!text_runs.is_empty() || !bg_rects.is_empty() || !image_runs.is_empty())
-            && text_runs.len() <= MAX_GPU_MASKS
+            && text_runs.len() <= MAX_GPU_MASKS_PER_FRAME
             && clip.x0 < clip.x1
             && clip.y0 < clip.y1
             && self.vulkan_pipeline.is_some()
@@ -822,6 +1050,7 @@ impl Surface {
         // DMA-BUF GPU zero-readback path when active & GPU-eligible.
         let mut dmabuf_device_bytes = 0u64;
         let mut rendered_via_dmabuf = false;
+        let mut dmabuf_device_lost = false;
 
         if self.use_dmabuf && gpu_eligible {
             if let Some(pipeline) = &self.vulkan_pipeline {
@@ -834,6 +1063,11 @@ impl Surface {
                     }
                 }
                 if let Some(slot_target) = self.dmabuf_targets[slot].as_mut() {
+                    if let Some(pending) =
+                        take_slot_pending_consumer_sync(&self.pool, &self.accounting, slot)
+                    {
+                        slot_target.pending_consumer_sync = Some(pending);
+                    }
                     let clip_rect = AtRect {
                         x: clip.x0 as i32,
                         y: clip.y0 as i32,
@@ -853,6 +1087,9 @@ impl Surface {
                         Err(err) if self.require_dmabuf || self.strict_no_transport_fallback => {
                             return Err(err);
                         }
+                        Err(AtResult::DeviceLost) => {
+                            dmabuf_device_lost = true;
+                        }
                         Err(_) => {}
                     }
                 } else if self.require_dmabuf || self.strict_no_transport_fallback {
@@ -862,11 +1099,16 @@ impl Surface {
         } else if self.use_dmabuf && (self.require_dmabuf || self.strict_no_transport_fallback) {
             return Err(AtResult::Unsupported);
         }
+        if dmabuf_device_lost {
+            self.fallback_to_host_on_device_loss()?;
+            dmabuf_device_bytes = 0;
+        }
 
         // Opaque-FD GPU zero-readback path when active & GPU-eligible
         let mut exported_prod_sync: Option<OwnedFd> = None;
         let mut opaque_device_bytes = 0u64;
         let mut rendered_via_opaque_fd = false;
+        let mut opaque_device_lost = false;
 
         if self.use_opaque_fd && !rendered_via_dmabuf && gpu_eligible {
             if let Some(pipeline) = &self.vulkan_pipeline {
@@ -879,20 +1121,10 @@ impl Surface {
                     }
                 }
                 if let Some(slot_target) = self.opaque_fd_targets[slot].as_mut() {
-                    if let Some(sync) = {
-                        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                        pool.slots[slot].pending_consumer_sync.take()
-                    } {
-                        if let Some(fd) = sync.sync_fd {
-                            self.accounting.open_fds.fetch_sub(1, Ordering::Relaxed);
-                            {
-                                let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                                pool.open_fds = pool.open_fds.saturating_sub(1);
-                            }
-                            if !sync.cancelled {
-                                slot_target.pending_consumer_sync = Some((sync.sync_kind, fd));
-                            }
-                        }
+                    if let Some(pending) =
+                        take_slot_pending_consumer_sync(&self.pool, &self.accounting, slot)
+                    {
+                        slot_target.pending_consumer_sync = Some(pending);
                     }
                     let clip_rect = AtRect {
                         x: clip.x0 as i32,
@@ -916,6 +1148,9 @@ impl Surface {
                         Err(err) if self.require_opaque_fd || self.strict_no_transport_fallback => {
                             return Err(err);
                         }
+                        Err(AtResult::DeviceLost) => {
+                            opaque_device_lost = true;
+                        }
                         Err(_) => {}
                     }
                 } else if self.require_opaque_fd || self.strict_no_transport_fallback {
@@ -928,10 +1163,17 @@ impl Surface {
         {
             return Err(AtResult::Unsupported);
         }
+        if opaque_device_lost {
+            self.fallback_to_host_on_device_loss()?;
+            opaque_device_bytes = 0;
+        }
 
         let mut pixels_opt: Option<Vec<u8>> = None;
         if !rendered_via_dmabuf && !rendered_via_opaque_fd {
-            if self.require_opaque_fd || self.require_dmabuf || self.strict_no_transport_fallback {
+            if self.require_opaque_fd
+                || self.require_dmabuf
+                || (self.strict_no_transport_fallback && (self.use_dmabuf || self.use_opaque_fd))
+            {
                 return Err(AtResult::Unsupported);
             }
 
@@ -957,6 +1199,28 @@ impl Surface {
             let mut cpu_composition = !gpu_eligible;
             let mut pixels = match gpu_pixels {
                 Some(Ok(pixels)) => pixels,
+                Some(Err(AtResult::DeviceLost)) => {
+                    self.fallback_to_host_on_device_loss()?;
+                    cpu_composition = true;
+                    let existing = {
+                        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                        pool.slots[slot].memory_data.take()
+                    };
+                    let mut fallback = match existing {
+                        Some(mut buf) if buf.len() == frame_bytes => {
+                            buf.fill(0);
+                            buf
+                        }
+                        _ => zeroed_frame(frame_bytes)?,
+                    };
+                    if full_background.is_some() && clear_color != 0 {
+                        let bytes = clear_color.to_ne_bytes();
+                        for px in fallback.chunks_exact_mut(4) {
+                            px.copy_from_slice(&bytes);
+                        }
+                    }
+                    fallback
+                }
                 Some(Err(AtResult::OutOfMemory)) | None => {
                     cpu_composition = true;
                     // Reuse slot buffer lazily if already allocated, else allocate on demand
@@ -1058,6 +1322,10 @@ impl Surface {
                 pool.slots[old_idx].full_damage = false;
                 pool.slots[old_idx].rendered_via_opaque_fd = false;
                 pool.slots[old_idx].rendered_via_dmabuf = false;
+                if self.pending_producer_syncs[old_idx].take().is_some() {
+                    pool.open_fds = pool.open_fds.saturating_sub(1);
+                    self.accounting.open_fds.fetch_sub(1, Ordering::Relaxed);
+                }
                 pool.slots[old_idx].state =
                     validate_slot_transition(pool.slots[old_idx].state, AtSlotState::Free)?;
             }
@@ -1182,6 +1450,7 @@ impl Surface {
 
         pool.ready_queue.pop_front();
         pool.active_leases = pool.active_leases.saturating_add(1);
+        pool.live_lease_ids.push(lease_id);
 
         Ok(FrameLease {
             surface_id: key.surface_id,
@@ -1218,7 +1487,6 @@ impl Surface {
             .as_ref()
             .ok_or(AtResult::Unsupported)?;
         let memory_fd = pipeline.export_slot_memory_fd(slot_target)?;
-        let producer_sync_fd = self.pending_producer_syncs[slot_idx].take();
         let consumer_sync_fd = if pipeline.context.has_bidirectional_binary_semaphore {
             Some(pipeline.export_semaphore_fd(
                 slot_target.consumer_semaphore,
@@ -1227,6 +1495,7 @@ impl Surface {
         } else {
             None
         };
+        let producer_sync_fd = self.pending_producer_syncs[slot_idx].take();
 
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         pool.lease_counter = pool.lease_counter.saturating_add(1);
@@ -1250,6 +1519,7 @@ impl Surface {
 
         pool.ready_queue.pop_front();
         pool.active_leases = pool.active_leases.saturating_add(1);
+        pool.live_lease_ids.push(lease_id);
 
         let producer_sync_kind = if producer_sync_fd.is_some() {
             AtSyncHandleKind::OpaqueBinarySemaphoreFd as u32
@@ -1349,6 +1619,7 @@ impl Surface {
 
         pool.ready_queue.pop_front();
         pool.active_leases = pool.active_leases.saturating_add(1);
+        pool.live_lease_ids.push(lease_id);
         let exported_fd_count = num_planes;
         pool.open_fds = pool.open_fds.saturating_add(exported_fd_count);
         self.accounting
@@ -1629,23 +1900,28 @@ impl Drop for Surface {
             }
         }
         self.accounting.active_surfaces.fetch_sub(1, Ordering::Relaxed);
-        if let Some(pipeline) = &self.vulkan_pipeline {
+        if let Some(pipeline) = self
+            .vulkan_pipeline
+            .as_ref()
+            .or_else(|| self.retired_pipelines.first())
+        {
             for target in self.opaque_fd_targets.iter_mut().flatten() {
                 pipeline.destroy_opaque_fd_slot_target(target);
             }
-            for mut target in self.retired_opaque_targets.drain(..) {
+            for (_, mut target) in self.retired_opaque_targets.drain(..) {
                 pipeline.destroy_opaque_fd_slot_target(&mut target);
             }
             for target in self.dmabuf_targets.iter_mut().flatten() {
                 pipeline.destroy_dmabuf_slot_target(target);
             }
-            for mut target in self.retired_dmabuf_targets.drain(..) {
+            for (_, mut target) in self.retired_dmabuf_targets.drain(..) {
                 pipeline.destroy_dmabuf_slot_target(&mut target);
             }
             if let Some(mut target) = self.vulkan_target.take() {
                 pipeline.destroy_target(&mut target);
             }
         }
+        self.retired_pipelines.clear();
     }
 }
 
@@ -1653,6 +1929,7 @@ impl Drop for FrameLease {
     fn drop(&mut self) {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         pool.active_leases = pool.active_leases.saturating_sub(1);
+        pool.release_lease_id(self.lease_id);
         let returned_pixels = std::mem::take(&mut self.memory_pixels);
         if !pool.destroyed {
             if let Some(slot) = pool.slot_mut_matching(
@@ -1686,6 +1963,7 @@ impl Drop for OpaqueFdFrameLease {
         self.consumer_sync_fd = None;
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         pool.active_leases = pool.active_leases.saturating_sub(1);
+        pool.release_lease_id(self.lease_id);
         pool.open_fds = pool.open_fds.saturating_sub(self.exported_fd_count);
         if self.exported_fd_count > 0 {
             self.accounting
@@ -1748,6 +2026,7 @@ impl Drop for DmabufFrameLease {
         }
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         pool.active_leases = pool.active_leases.saturating_sub(1);
+        pool.release_lease_id(self.lease_id);
         pool.open_fds = pool.open_fds.saturating_sub(self.exported_fd_count);
         if self.exported_fd_count > 0 {
             self.accounting
@@ -1762,7 +2041,12 @@ impl Drop for DmabufFrameLease {
                 self.allocation_generation,
                 self.lease_id,
             ) {
-                slot.state = AtSlotState::Free;
+                let next = if slot.pending_consumer_sync.is_some() {
+                    AtSlotState::VkReacquired
+                } else {
+                    AtSlotState::Free
+                };
+                slot.state = next;
                 slot.lease_id = 0;
                 return;
             }
@@ -2098,6 +2382,113 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_opaque_pool_lease_releases_after_surface_destroy() {
+        let desc = AtSurfaceDesc {
+            abi_version: AT_RENDERER_ABI_VERSION,
+            struct_size: std::mem::size_of::<AtSurfaceDesc>() as u32,
+            surface_id: 31,
+            initial_extent: AtExtent {
+                width: 4,
+                height: 4,
+            },
+            scale_factor: 1.0,
+            max_buffer_count: 1,
+            flags: 0,
+        };
+        // No GPU target here: this covers pool cancellation, not Vulkan/GTK target lifetime.
+        let surface = Surface::new_for_renderer(
+            &desc,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Arc::new(RwLock::new(ResourceStore::default())),
+            Arc::new(RendererAccounting::default()),
+        )
+        .unwrap();
+        let pool = Arc::clone(&surface.pool);
+        let accounting = Arc::clone(&surface.accounting);
+        {
+            let mut guard = pool.lock().unwrap();
+            let slot = &mut guard.slots[0];
+            slot.state = AtSlotState::Exported;
+            slot.allocated = true;
+            slot.allocation_generation = 1;
+            slot.lease_id = 7;
+            slot.sequence = 8;
+            guard.active_leases = 1;
+        }
+        let lease = OpaqueFdFrameLease {
+            surface_id: 31,
+            sequence: 8,
+            resize_generation: surface.resize_generation,
+            allocation_generation: 1,
+            import_generation: 1,
+            lease_id: 7,
+            slot_index: 0,
+            extent: desc.initial_extent,
+            scale_factor: 1.0,
+            pixel_format: AtPixelFormat::Rgba8 as u32,
+            vulkan_format: AT_VK_FORMAT_R8G8B8A8_UNORM,
+            gl_internal_format: AT_GL_RGBA8,
+            tiling: AtImageTiling::Optimal as u32,
+            dedicated_allocation: 0,
+            device_uuid: [0; 16],
+            allocation_size: 0,
+            binding_offset: 0,
+            memory_fd: None,
+            producer_sync_kind: AtSyncHandleKind::None as u32,
+            producer_sync_fd: None,
+            consumer_sync_kind: AtSyncHandleKind::None as u32,
+            consumer_sync_fd: None,
+            src_queue_family_index: 0,
+            dst_queue_family_index: AT_QUEUE_FAMILY_EXTERNAL,
+            damage_rects: Vec::new(),
+            retained_bytes: 0,
+            pool: Arc::clone(&pool),
+            accounting,
+            exported_fd_count: 0,
+        };
+        let completion = AtConsumerCompletion {
+            surface_id: 31,
+            resize_generation: lease.resize_generation,
+            allocation_generation: 1,
+            sequence: 8,
+            lease_id: 7,
+            cancelled: 1,
+            ..AtConsumerCompletion::default()
+        };
+        lease.notify_consumer_done(&completion).unwrap();
+        {
+            let guard = pool.lock().unwrap();
+            assert!(
+                guard.slots[0]
+                    .pending_consumer_sync
+                    .as_ref()
+                    .unwrap()
+                    .cancelled
+            );
+            assert_eq!(guard.slots[0].state, AtSlotState::ConsumerRetiring);
+        }
+        drop(surface);
+        // GTK can finalize a texture on a consumer thread after producer teardown.
+        std::thread::spawn(move || {
+            lease.notify_consumer_done(&completion).unwrap();
+            drop(lease);
+        })
+        .join()
+        .unwrap();
+        let guard = pool.lock().unwrap();
+        assert!(guard.destroyed);
+        assert_eq!(guard.active_leases, 0);
+        assert_eq!(guard.open_fds, 0);
+    }
+
+    #[test]
     fn rejected_resize_preserves_ready_frame_and_lease() {
         let pool = Arc::new(Mutex::new(SurfacePoolState {
             surface_id: 1,
@@ -2147,6 +2538,7 @@ mod tests {
             host_bytes_allocated: 64,
             device_bytes_allocated: 0,
             old_generation_bytes_retained: 0,
+            live_lease_ids: Vec::new(),
             destroyed: false,
         }));
         let mut surface = Surface {
@@ -2175,7 +2567,10 @@ mod tests {
             retired_opaque_targets: Vec::new(),
             dmabuf_targets: [None, None, None],
             retired_dmabuf_targets: Vec::new(),
+            retired_pipelines: Vec::new(),
             resources: Arc::new(RwLock::new(ResourceStore::default())),
+            shared_route_policy: None,
+            last_observed_policy: None,
             pending_producer_syncs: [None, None, None],
         };
         let pixels = {

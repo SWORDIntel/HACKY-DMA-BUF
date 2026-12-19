@@ -16,10 +16,11 @@ SCRIPT = ROOT / "scripts/stage_ghostty.py"
 SPEC = importlib.util.spec_from_file_location("stage_ghostty", SCRIPT)
 stage_ghostty = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(stage_ghostty)
-PATCH = ROOT / "desktop/patches/ghostty/0001-arxant-renderer.patch"
-MANIFEST = ROOT / "desktop/patches/ghostty/PATCHSET.json"
+PATCH = ROOT / "patches/0001-arxant-renderer.patch"
+MANIFEST = ROOT / "patches/PATCHSET.json"
 OBJECTS = Path.home() / ".cache/terminal-provenance/ghostty.git"
-VENDOR = ROOT / "desktop/vendor/ghostty"
+VENDOR = ROOT.parent / "vendor/ghostty"
+MATERIALIZED = ROOT / "changed-zig-sources"
 
 
 def sha256(data):
@@ -27,7 +28,7 @@ def sha256(data):
 
 
 def replay(destination, *, patch=PATCH, manifest=MANIFEST, objects=OBJECTS, commit=None,
-           lock=ROOT / "desktop/upstream.lock.json"):
+           lock=ROOT / "upstream.lock.json"):
     return stage_ghostty.stage(objects=objects, build_dir=destination.parent, output=destination,
                                patch=patch, manifest=manifest, lock=lock, commit=commit)
 
@@ -40,7 +41,9 @@ def cli(build_dir, output, *extra):
 def test_replay_pinned_archive(tmp_path):
     pristine = tmp_path / "pristine"
     source = replay(pristine)
-    assert len(source) == 23
+    assert len(source) == 25
+    for entry in source:
+        assert (pristine / entry["path"]).read_bytes() == (MATERIALIZED / entry["path"]).read_bytes()
     config = (pristine / "src/build/Config.zig").read_text()
     assert config.index("    config.arxant_terminal_host_lib =") < config.index("    // Feature Flags"), (
         "host options must remain inside Config.load before feature flags"
@@ -155,7 +158,7 @@ def test_arxant_dmabuf_lease_reaches_gdk_destroy(tmp_path):
     api = (tree / "src/renderer/Arxant.zig").read_text()
     gtk = (tree / "src/apprt/gtk/class/render_surface.zig").read_text()
     generic = (tree / "src/renderer/generic.zig").read_text()
-    rust = (ROOT / "desktop/renderer/src/lib.rs").read_text()
+    rust = (ROOT.parent / "renderer/src/lib.rs").read_text()
 
     poll = rust.split("pub unsafe extern \"C\" fn at_surface_poll_frame(", 1)[1]
     poll = poll.split("pub unsafe extern \"C\" fn ", 1)[0]
@@ -253,7 +256,7 @@ def test_arxant_renderer_route_and_opaque_fd_gl(tmp_path):
     device = (tree / "src/renderer/arxant/Device.zig").read_text()
     gtk = (tree / "src/apprt/gtk/class/render_surface.zig").read_text()
     surface = (tree / "src/apprt/gtk/class/surface.zig").read_text()
-    header = (ROOT / "desktop/renderer/include/arxant_renderer.h").read_text()
+    header = (ROOT.parent / "renderer/include/arxant_renderer.h").read_text()
 
     # The route ABI is wired, not merely declared.
     assert "at_renderer_set_route_policy" in device
@@ -264,6 +267,11 @@ def test_arxant_renderer_route_and_opaque_fd_gl(tmp_path):
     assert configure.index("at_renderer_set_route_policy") < \
         configure.index("at_renderer_get_route_policy") < \
         configure.index("at_renderer_query_capabilities")
+    # Fix the producer's route to the probed consumer transport before surface creation.
+    assert configure.index("self.transport = transportFromCapabilities(caps)") < configure.index(
+        "selected_policy.preferred_transport = @intFromEnum(self.transport)"
+    ) < configure.index("at_renderer_set_route_policy(renderer, &selected_policy)")
+    assert "return mapResultError(pin_res);" in configure
     # The policy must be settled before the surface transport is fixed.
     enter = api.split("pub fn threadEnter", 1)[1].split("pub fn threadExit", 1)[0]
     assert enter.index("self.device.configure(") < enter.index("arxant.at_surface_create(")
@@ -305,12 +313,62 @@ def test_arxant_renderer_route_and_opaque_fd_gl(tmp_path):
     assert "glSignalSemaphoreEXT" in import_fn
     assert "signal_semaphore" in import_fn
     assert "consumer_sync_fd" in import_fn and "glFlush" in import_fn
-    assert "gdk_gl_context_get_current()" in import_fn and "gdk_gl_context_clear_current()" in import_fn
+    # 0005: save/restore the previously-current GL context instead of
+    # unconditionally clearing it (GLX dispatch is context-sensitive).
+    assert "fn saveGlContext" in gtk and "fn restoreGlContext" in gtk
+    assert "gdk_gl_context_clear_current()" in gtk
+    assert import_fn.count("restoreGlContext") >= 2
+    assert gtk.index("fn saveGlContext") < gtk.index("fn rebuildOpaqueFdGlTexture")
     # The GL probe is reported to the renderer before the transport is chosen.
     probe = surface.split("pub fn renderDeviceOptions", 1)[1].split("//---------------------------------------------------------------", 1)[0]
     assert "fillGlProbe(&probe)" in probe and "options.gl_probe = probe" in probe
     # Existing dmabuf/memory paths stay intact.
     assert "fn rebuildDmabufTexture" in gtk and "fn rebuildMemoryTexture" in gtk
+
+
+def test_arxant_dmabuf_retries_zero_copy_route_and_telemetry(tmp_path):
+    tree = VENDOR if VENDOR.is_dir() else tmp_path / "pristine"
+    if not VENDOR.is_dir():
+        replay(tree)
+    opengl = (tree / "src/renderer/OpenGL.zig").read_text()
+    gtk = (tree / "src/apprt/gtk/class/render_surface.zig").read_text()
+    api = (tree / "src/renderer/Arxant.zig").read_text()
+    renderer = (tree / "src/renderer.zig").read_text()
+    surface = (tree / "src/Surface.zig").read_text()
+    thread = (tree / "src/renderer/Thread.zig").read_text()
+    generic = (tree / "src/renderer/generic.zig").read_text()
+
+    # 0004: bounded DMA-BUF retries in the OpenGL consumer; failures degrade
+    # the context instead of retrying forever.
+    assert "const dmabuf_failure_limit = 3;" in opengl
+    assert "dmabuf_failures: u8 = 0," in opengl
+    assert "self.dmabuf_failures < dmabuf_failure_limit" in opengl
+
+    # 0007: failed DmabufTextureBuilder GError values are freed.
+    assert "defer err.free();" in gtk
+    # 0007: unhealthy presentation downgrades to memory before any further
+    # submit work, not after a GPU-only frame has been enqueued.
+    submit = api.split("pub fn submitFrame", 1)[1]
+    assert "r.presentationHealth() == .unhealthy" in submit
+    assert submit.index("self.downgradeToMemory();") < submit.index("screen_w")
+
+    # 0008: explicit .vulkan keeps the plain availability probe; .auto only
+    # selects Vulkan when the negotiated transport is zero-copy.
+    assert (
+        "fn probeVulkanAvailable(options: Arxant.Device.Options, require_zero_copy: bool) bool"
+        in renderer
+    )
+    assert "if (probeVulkanAvailable(options, false))" in renderer
+    assert "if (probeVulkanAvailable(options, true))" in renderer
+    assert "caps.selected_transport == @intFromEnum(arxant_abi.TransportKind.dmabuf) or" in renderer
+    assert "caps.selected_transport == @intFromEnum(arxant_abi.TransportKind.opaque_fd_gl)" in renderer
+
+    # 0006: frame latency telemetry is wired across the whole pipeline.
+    for symbol in ("takeFrameProducedNs", "markInputTimestamp", "consumeInputTimestamp"):
+        assert symbol in renderer and symbol in generic
+    assert "t.renderer.markInputTimestamp();" in thread
+    assert "self.renderer.markInputTimestamp();" in surface
+    assert "input_to_frame_ms=" in gtk
 
 
 def test_gtk_host_control_integration(tmp_path):
@@ -392,7 +450,7 @@ def test_gtk_host_control_integration(tmp_path):
 
 
 def test_tampered_archive_fingerprint_rejected(tmp_path):
-    locked = json.loads((ROOT / "desktop/upstream.lock.json").read_text())
+    locked = json.loads((ROOT / "upstream.lock.json").read_text())
     locked["sources"]["ghostty"]["snapshot_sha256"] = "0" * 64
     tampered = tmp_path / "lock.json"
     tampered.write_text(json.dumps(locked))
@@ -459,7 +517,7 @@ def test_cli_stages_beneath_enclosing_git_checkout(tmp_path, monkeypatch):
 def test_cli_rejects_corruption_without_publishing(tmp_path, kind, message):
     output = tmp_path / "ghostty"
     if kind == "lock":
-        data = json.loads((ROOT / "desktop/upstream.lock.json").read_text())
+        data = json.loads((ROOT / "upstream.lock.json").read_text())
         data["sources"]["ghostty"]["snapshot_sha256"] = "0" * 64
         override = tmp_path / "lock.json"
         override.write_text(json.dumps(data))
@@ -504,14 +562,15 @@ def test_cli_refuses_output_outside_build_dir(tmp_path):
     assert not output.exists()
 
 
-def test_stage_refuses_vendor_destination(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    vendor = project / "desktop/vendor"
-    vendor.mkdir(parents=True)
-    monkeypatch.setattr(stage_ghostty, "ROOT", project)
-    output = vendor / "ghostty"
-    with pytest.raises(ValueError, match="desktop/vendor"):
-        stage_ghostty.stage(objects=OBJECTS, build_dir=vendor, output=output)
+@pytest.mark.parametrize("source", ["vendor", "ghostty-bridge/changed-zig-sources"])
+def test_stage_refuses_source_destination(tmp_path, monkeypatch, source):
+    root = tmp_path / "ghostty-bridge"
+    protected = tmp_path / source
+    protected.mkdir(parents=True)
+    monkeypatch.setattr(stage_ghostty, "ROOT", root)
+    output = protected / "ghostty"
+    with pytest.raises(ValueError, match=f"output must not be inside {protected.name}"):
+        stage_ghostty.stage(objects=OBJECTS, build_dir=protected, output=output)
     assert not output.exists()
 
 

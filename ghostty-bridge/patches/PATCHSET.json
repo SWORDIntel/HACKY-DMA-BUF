@@ -9,6 +9,30 @@
     {
       "path": "0002-arxant-host-control.patch",
       "sha256": "9c509564690cea6f9ddfd13a54232d90d0037a6b6e51a0fc9a1da7c3917c5b30"
+    },
+    {
+      "path": "0003-pin-negotiated-transport.patch",
+      "sha256": "49a354e42ef91b71a8435eac9134259d55a1fba08df67a4f252357c604ce33ff"
+    },
+    {
+      "path": "0004-bound-opengl-dmabuf-retries.patch",
+      "sha256": "0ab1d0eb3f48c9afcb6c472b71adebb4e021834376e418899b3df7ebad2ecc80"
+    },
+    {
+      "path": "0005-restore-gl-context.patch",
+      "sha256": "6c8e4eaaeaef364a5b2862f2d2d34797402f71ebafd7faeac60987e129c80f5d"
+    },
+    {
+      "path": "0006-renderer-frame-telemetry.patch",
+      "sha256": "dbef88a5b295e7fa52d73d4781220705fba18bd2611e695cdeca5147547119c9"
+    },
+    {
+      "path": "0007-dmabuf-error-free-and-early-downgrade.patch",
+      "sha256": "021f4ecded8f5733168fa074a33e83f06e38026304eb93b5255d81364b994c40"
+    },
+    {
+      "path": "0008-auto-route-requires-zero-copy.patch",
+      "sha256": "155023223df2679e32fbe462d8667f0d1ddb0b8a19f30cb086b5e904bd5dd73e"
     }
   ],
   "scope": "src/**/*.zig (changed Zig source only; build.zig verified unchanged)",
@@ -20,6 +44,11 @@
     "unrelated vendor files outside the captured changed-source list"
   ],
   "changed_sources": [
+    {
+      "path": "src/Surface.zig",
+      "base_sha256": "a63a77a8c01598366d82498661cfbb9244391036578422e7b3b37cbdc737b318",
+      "sha256": "9d8495b7b0e417ad4673df4502e0e1883449856fb344089d2c8a9252ded5300d"
+    },
     {
       "path": "src/apprt/gtk/arxant_host.zig",
       "base_sha256": null,
@@ -33,7 +62,7 @@
     {
       "path": "src/apprt/gtk/class/render_surface.zig",
       "base_sha256": "db69b12b4db444743ff67fb629a18eb60ed2dad76fb6f64c76c3c39c9dac7b2e",
-      "sha256": "e191c87f5fef58659c0b337bc1a68bd0f04633765c6f4b14a44c5e386b339124"
+      "sha256": "aabe6dcb71cdcd9346b1b09248768d52103f93d39071357a9a36c70d7e6a228d"
     },
     {
       "path": "src/apprt/gtk/class/surface.zig",
@@ -53,7 +82,12 @@
     {
       "path": "src/renderer/Arxant.zig",
       "base_sha256": null,
-      "sha256": "a653204767f186e9e047e64fd014883e698d6e82b392f57382d286c60ab15073"
+      "sha256": "d6937beb8e14cfe609201cb75ed3d513ce992416abb648d9e9cf0e9732743382"
+    },
+    {
+      "path": "src/renderer/OpenGL.zig",
+      "base_sha256": "982be46ee1ac32c02211152e72b60eeb8ee3bf199eb9bf4289c68caff127a6ae",
+      "sha256": "58ff69b7374b0c5c85a452e077acb8423e815e24ceb6d46e1d451704fcf13c41"
     },
     {
       "path": "src/renderer/Overlay.zig",
@@ -63,12 +97,12 @@
     {
       "path": "src/renderer/Thread.zig",
       "base_sha256": "8f6e43a2a89e17078348a7c30d6057859ec1a7459859e7cc5c44b14baadbf32a",
-      "sha256": "dc7c4e8cc701b70df9c6e19f0fd863259453c5e2a3147b0b328ca86867e377fc"
+      "sha256": "7a9aeb5bce6c78c9b4da7e6b84fc2cde744d95d596117a47b805d420ee8c75f8"
     },
     {
       "path": "src/renderer/arxant/Device.zig",
       "base_sha256": null,
-      "sha256": "ebe63b5cb28cdfd804ddc561fe1f70f8327c30c9ea55b3ebaee69e8e7ce64d1d"
+      "sha256": "3b644197e04c39b05e77f333e254bcb04f6f6a37b96671db592778fa06d59b7c"
     },
     {
       "path": "src/renderer/arxant/Frame.zig",
@@ -123,7 +157,7 @@
     {
       "path": "src/renderer/generic.zig",
       "base_sha256": "07796ed3c5852e834442d64b1b2f79d35868b469b81c69f82bd390dad3896b1e",
-      "sha256": "beb4968b23e2cc48254a33c925949d9f1e864a7ab64579cd046debf88c04f55c"
+      "sha256": "d898f1be2452bdf01b2a600d369375cbbf30400f42dda26a2ccddaa985921c15"
     },
     {
       "path": "src/renderer/image.zig",
@@ -133,7 +167,7 @@
     {
       "path": "src/renderer.zig",
       "base_sha256": "e28c74524f65af35c3a3fd6fc2562a54167eb4563eb11cb4caf5496b4cf7ca49",
-      "sha256": "b866d1d881d982f0987fef267da730c63a3c60c5664620340acca7b1df2ca3bc"
+      "sha256": "3ad00f64bf9478c652323238ba219fadb7a17b7a31b9176c633f2333e5d02ec9"
     }
   ]
 }

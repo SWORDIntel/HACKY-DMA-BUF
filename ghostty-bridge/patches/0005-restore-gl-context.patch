@@ -1,0 +1,80 @@
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -529,6 +529,21 @@
+         priv.gl_generation +%= 1;
+     }
+ 
++    fn saveGlContext() ?*gdk.GLContext {
++        const previous = gdk_c.gdk_gl_context_get_current();
++        if (previous) |context| _ = context.as(gobject.Object).ref();
++        return previous;
++    }
++
++    fn restoreGlContext(previous: ?*gdk.GLContext) void {
++        if (previous) |context| {
++            gdk_c.gdk_gl_context_make_current(context);
++            context.as(gobject.Object).unref();
++        } else {
++            gdk_c.gdk_gl_context_clear_current();
++        }
++    }
++
+     /// Fill an `at_gl_context_probe`-shaped struct with the live GL context.
+     /// Returns false (leaving the probe zeroed) when no context is available,
+     /// which makes the renderer refuse the opaque-FD transport instead of
+@@ -539,10 +554,9 @@
+         const context = self.ensureGlContext() orelse return false;
+         const priv = self.private();
+ 
++        const previous = saveGlContext();
+         gdk_c.gdk_gl_context_make_current(context);
+-        defer if (gdk_c.gdk_gl_context_get_current()) |current| {
+-            if (current == context) gdk_c.gdk_gl_context_clear_current();
+-        };
++        defer restoreGlContext(previous);
+ 
+         var major: c_int = 0;
+         var minor: c_int = 0;
+@@ -709,8 +723,9 @@
+             sync: gl.GLsync = null,
+ 
+             fn releaseGl(h: *@This()) void {
++                const previous = Self.saveGlContext();
+                 gdk_c.gdk_gl_context_make_current(h.context);
+-                defer gdk_c.gdk_gl_context_clear_current();
++                defer Self.restoreGlContext(previous);
+                 if (h.sync) |sync| gl.glDeleteSync(sync);
+                 h.sync = null;
+                 if (h.signal_semaphore != 0) {
+@@ -746,6 +761,7 @@
+                 holder.releaseGl();
+                 _ = holder.frame.notifyConsumerDone(false);
+                 holder.frame.deinit();
++                holder.context.as(gobject.Object).unref();
+                 holder.alloc.destroy(holder);
+             }
+         };
+@@ -756,11 +772,12 @@
+ 
+         holder.* = .{ .alloc = alloc, .frame = frame, .context = context };
+         errdefer holder.frame.deinit();
++        _ = context.as(gobject.Object).ref();
++        errdefer context.as(gobject.Object).unref();
+ 
++        const previous = saveGlContext();
+         gdk_c.gdk_gl_context_make_current(context);
+-        defer if (gdk_c.gdk_gl_context_get_current()) |current| {
+-            if (current == context) gdk_c.gdk_gl_context_clear_current();
+-        };
++        defer restoreGlContext(previous);
+         while (gl.glGetError() != gl.NO_ERROR) {}
+ 
+         gl.glCreateMemoryObjectsEXT(1, &holder.memory_object);
+@@ -873,7 +890,6 @@
+             _ = holder.frame.notifyConsumerDone(true);
+             return error.OpaqueGlUnavailable;
+         };
+-        gdk_c.gdk_gl_context_clear_current();
+ 
+         log.debug("imported opaque-FD GL frame sequence={} {}x{}", .{
+             frame.sequence,

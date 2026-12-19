@@ -490,6 +490,7 @@ fn wakeupCallback(
         log.err("error draining mailbox err={}", .{err});
 
     // Render immediately
+    t.renderer.markInputTimestamp();
     _ = renderCallback(t, undefined, undefined, {});
 
     // PageList mutations maintain their own compression dirty state. Checking

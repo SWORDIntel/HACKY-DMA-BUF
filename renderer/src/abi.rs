@@ -295,12 +295,23 @@ pub struct AtDrawBatch {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AtDmabufPlane {
     pub fd: c_int,
     pub offset: u32,
     pub stride: u32,
     pub _reserved: u32,
+}
+
+impl Default for AtDmabufPlane {
+    fn default() -> Self {
+        Self {
+            fd: -1,
+            offset: 0,
+            stride: 0,
+            _reserved: 0,
+        }
+    }
 }
 
 pub type AtReleaseCallback = unsafe extern "C" fn(user_data: *mut c_void);

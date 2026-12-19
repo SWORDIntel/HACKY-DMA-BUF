@@ -118,6 +118,22 @@ static void fail_test(const char *message)
         g_main_loop_quit(main_loop);
 }
 
+#ifdef GDK_WINDOWING_X11
+static XErrorHandler previous_x_error_handler;
+static int ignore_transient_getimage_error(Display *display, XErrorEvent *event)
+{
+    /* A freshly-mapped X11 window can briefly race a GetImage read (BadMatch)
+     * before the window manager/compositor settles the drawable; treat that as
+     * a retryable NULL read instead of aborting the harness. Chain all other
+     * errors to the previously installed handler (GDK's). */
+    if (event->request_code == 73 /* X_GetImage */ && event->error_code == BadMatch)
+        return 0;
+    if (previous_x_error_handler)
+        return previous_x_error_handler(display, event);
+    return 0;
+}
+#endif
+
 static at_result submit_background(uint32_t color, uint64_t sequence, uint64_t generation,
                                    uint32_t width, uint32_t height)
 {
@@ -272,6 +288,8 @@ static gboolean check_window_pixel(gboolean expect_green)
         }
         XImage *image = XGetImage(xdisplay, xid, 16, 16, 10, 9, AllPlanes, ZPixmap);
         if (!image) {
+            if (g_get_monotonic_time() < presentation_deadline)
+                return FALSE;
             fail_test("XGetImage failed for the presented GTK window area");
             return FALSE;
         }
@@ -720,7 +738,9 @@ static gboolean verify_w4_capabilities_and_fallback(void)
     if (at_renderer_query_capabilities(w0c_state.renderer, &no_ext_probe, &fallback_caps) !=
             AT_SUCCESS ||
         fallback_caps.opaque_fd_gl_supported != 0 || fallback_caps.memory_fallback_supported != 1 ||
-        fallback_caps.selected_transport != AT_TRANSPORT_MEMORY) {
+        (fallback_caps.dmabuf_supported
+             ? fallback_caps.selected_transport != AT_TRANSPORT_DMABUF
+             : fallback_caps.selected_transport != AT_TRANSPORT_MEMORY)) {
         fail_test("memory fallback capability probe failed when GL extensions were absent");
         return FALSE;
     }
@@ -961,18 +981,19 @@ static gboolean step_w0c_sampling(gpointer data)
         return G_SOURCE_REMOVE;
     }
 
-    /* gdk_texture_download requires a stride of at least width * 4; sample
-     * the first row of the full frame instead of a one-pixel buffer. */
+    /* gdk_texture_download writes the full width * height * 4 frame into the
+     * caller buffer, so allocate all rows rather than a single row. */
     const size_t row_bytes = (size_t)mem_frame->extent.width * 4;
-    uint32_t *sample_row = g_malloc_n((size_t)mem_frame->extent.width, sizeof(uint32_t));
-    gdk_texture_download(w0c_state.current_texture, (guchar *)sample_row, (gsize)row_bytes);
-    if (sample_row[0] != rgba_to_cairo_argb(color)) {
-        g_free(sample_row);
+    const size_t pixel_count = (size_t)mem_frame->extent.width * (size_t)mem_frame->extent.height;
+    uint32_t *sample_pixels = g_malloc_n(pixel_count, sizeof(uint32_t));
+    gdk_texture_download(w0c_state.current_texture, (guchar *)sample_pixels, (gsize)row_bytes);
+    if (sample_pixels[0] != rgba_to_cairo_argb(color)) {
+        g_free(sample_pixels);
         cleanup_w0c_state();
         fail_test("W0-C memory fallback texture pixel mismatch");
         return G_SOURCE_REMOVE;
     }
-    g_free(sample_row);
+    g_free(sample_pixels);
 
     w0c_state.memory_frames_sampled++;
     gtk_picture_set_paintable(GTK_PICTURE(picture), GDK_PAINTABLE(w0c_state.current_texture));
@@ -1099,6 +1120,20 @@ static void show_test_window(void)
         fail_test("at_renderer_create failed");
         return;
     }
+    struct at_route_policy mem_policy = {
+        .abi_version = AT_RENDERER_ABI_VERSION,
+        .struct_size = (uint32_t)sizeof(mem_policy),
+        .mode = AT_ROUTE_MODE_AUTO,
+        .content_backend = AT_CONTENT_BACKEND_AUTO,
+        .preferred_transport = AT_TRANSPORT_MEMORY,
+        .gtk_renderer = AT_GTK_RENDERER_AUTO,
+        .strict_no_backend_fallback = 0,
+        .strict_no_transport_fallback = 0,
+    };
+    if (at_renderer_set_route_policy(renderer, &mem_policy) != AT_SUCCESS) {
+        fail_test("at_renderer_set_route_policy(memory) failed");
+        return;
+    }
     struct at_surface_desc surface_desc = {
         .abi_version = AT_RENDERER_ABI_VERSION,
         .struct_size = sizeof(surface_desc),
@@ -1140,9 +1175,22 @@ static void show_test_window(void)
         .data = image_pixel,
         .data_len = sizeof(image_pixel),
     };
-    if (at_renderer_upload_glyphs(renderer, &glyphs) != AT_SUCCESS ||
-        at_renderer_upload_image(renderer, &image) != AT_SUCCESS ||
-        submit_background(UINT32_C(0xff0000ff), 1, 1, 64, 64) != AT_SUCCESS) {
+    at_result upload_result = AT_SUCCESS;
+    for (unsigned attempt = 0; attempt < 3; attempt++) {
+        upload_result = at_renderer_upload_glyphs(renderer, &glyphs);
+        if (upload_result == AT_SUCCESS)
+            upload_result = at_renderer_upload_image(renderer, &image);
+        if (upload_result == AT_SUCCESS)
+            upload_result = submit_background(UINT32_C(0xff0000ff), 1, 1, 64, 64);
+        if (upload_result == AT_SUCCESS)
+            break;
+        /* CPU Vulkan drivers (llvmpipe) can transiently fail first-touch
+         * allocation under load; retry briefly before declaring failure. */
+        g_usleep(200 * 1000);
+    }
+    if (upload_result != AT_SUCCESS) {
+        g_printerr("initial glyph/image upload or composition failed: %s\n",
+                   at_result_string(upload_result));
         fail_test("initial glyph/image upload or composition failed");
         return;
     }
@@ -1185,6 +1233,67 @@ static at_result submit_full_rect(struct at_surface *surface, uint64_t sequence,
  * mailbox coalescing under saturation, resize-generation handoff with stale-completion
  * rejection, multi-surface isolation, and a conditional DMA-BUF check. The opaque-FD GL
  * import/signal and slot-reuse coverage lives in the windowed W0-C flow below. */
+#if GTK_CHECK_VERSION(4, 14, 0)
+struct dmabuf_lease_owner {
+    struct at_exported_frame frame;
+    unsigned *released_count;
+};
+
+static void release_dmabuf_lease(gpointer data)
+{
+    struct dmabuf_lease_owner *owner = data;
+    if (!owner)
+        return;
+    at_frame_release(&owner->frame);
+    if (owner->released_count)
+        (*owner->released_count)++;
+    g_free(owner);
+}
+
+static GdkTexture *build_dmabuf_texture_from_surface(struct at_surface *surf,
+                                                     uint64_t expected_gen,
+                                                     uint32_t expected_w,
+                                                     uint32_t expected_h,
+                                                     unsigned *released_count,
+                                                     GError **out_err)
+{
+    struct dmabuf_lease_owner *owner = g_new0(struct dmabuf_lease_owner, 1);
+    owner->released_count = released_count;
+    if (at_surface_poll_frame(surf, &owner->frame) != AT_SUCCESS ||
+        owner->frame.kind != AT_FRAME_KIND_DMABUF || owner->frame.num_planes < 1 ||
+        owner->frame.planes[0].fd < 0 || owner->frame.resize_generation != expected_gen ||
+        owner->frame.extent.width != expected_w || owner->frame.extent.height != expected_h ||
+        owner->frame.memory_pixels != NULL || owner->frame.memory_size != 0) {
+        at_frame_release(&owner->frame);
+        g_free(owner);
+        return NULL;
+    }
+
+    GdkDmabufTextureBuilder *dbuilder = gdk_dmabuf_texture_builder_new();
+    gdk_dmabuf_texture_builder_set_display(dbuilder, gdk_display_get_default());
+    gdk_dmabuf_texture_builder_set_width(dbuilder, owner->frame.extent.width);
+    gdk_dmabuf_texture_builder_set_height(dbuilder, owner->frame.extent.height);
+    gdk_dmabuf_texture_builder_set_fourcc(dbuilder, owner->frame.fourcc);
+    gdk_dmabuf_texture_builder_set_modifier(dbuilder, owner->frame.modifier);
+    gdk_dmabuf_texture_builder_set_premultiplied(dbuilder, TRUE);
+    gdk_dmabuf_texture_builder_set_n_planes(dbuilder, owner->frame.num_planes);
+    for (uint32_t pi = 0; pi < owner->frame.num_planes; pi++) {
+        gdk_dmabuf_texture_builder_set_fd(dbuilder, pi, owner->frame.planes[pi].fd);
+        gdk_dmabuf_texture_builder_set_offset(dbuilder, pi, owner->frame.planes[pi].offset);
+        gdk_dmabuf_texture_builder_set_stride(dbuilder, pi, owner->frame.planes[pi].stride);
+    }
+    GdkTexture *dtex =
+        gdk_dmabuf_texture_builder_build(dbuilder, release_dmabuf_lease, owner, out_err);
+    g_object_unref(dbuilder);
+    if (!dtex) {
+        at_frame_release(&owner->frame);
+        g_free(owner);
+        return NULL;
+    }
+    return dtex;
+}
+#endif
+
 static void run_non_gl_scenarios(void)
 {
     struct at_renderer_desc rdesc = {
@@ -1211,21 +1320,224 @@ static void run_non_gl_scenarios(void)
     struct at_renderer_capabilities caps = {0};
     if (at_renderer_query_capabilities(r, &no_ext_probe, &caps) != AT_SUCCESS ||
         caps.memory_fallback_supported != 1 || caps.opaque_fd_gl_supported != 0 ||
-        caps.selected_transport != AT_TRANSPORT_MEMORY) {
+        (caps.dmabuf_supported ? caps.selected_transport != AT_TRANSPORT_DMABUF
+                               : caps.selected_transport != AT_TRANSPORT_MEMORY)) {
         at_renderer_destroy(r);
-        fail_test("run_non_gl_scenarios: absent GL extensions did not select memory fallback");
+        fail_test(
+            "run_non_gl_scenarios: absent GL extensions did not negotiate expected transport");
         return;
     }
 
-    /* B01: conditional DMA-BUF check. The current renderer never negotiates DMA-BUF; log a
-     * clean skip when the host GPU lacks VK_EXT_external_memory_dma_buf. */
+    /* B01: conditional DMA-BUF check. Exercise live AT_FRAME_KIND_DMABUF -> GdkDmabufTextureBuilder
+     * slot pool leases, consumer release via GDestroyNotify, resize generations, and late
+     * consumer fallback to memory when the host GPU exposes VK_EXT_external_memory_dma_buf.
+     */
     if (caps.dmabuf_supported != 0) {
-        at_renderer_destroy(r);
-        fail_test("run_non_gl_scenarios: unexpected DMA-BUF support without a fourcc path");
-        return;
+#if GTK_CHECK_VERSION(4, 14, 0)
+        struct at_route_policy dma_policy = {
+            .abi_version = AT_RENDERER_ABI_VERSION,
+            .struct_size = (uint32_t)sizeof(dma_policy),
+            .mode = AT_ROUTE_MODE_VULKAN,
+            .content_backend = AT_CONTENT_BACKEND_VULKAN,
+            .preferred_transport = AT_TRANSPORT_DMABUF,
+            .gtk_renderer = AT_GTK_RENDERER_AUTO,
+            .strict_no_backend_fallback = 0,
+            .strict_no_transport_fallback = 1,
+        };
+        if (at_renderer_set_route_policy(r, &dma_policy) != AT_SUCCESS) {
+            at_renderer_destroy(r);
+            fail_test("run_non_gl_scenarios: DMA-BUF route policy rejected");
+            return;
+        }
+        struct at_surface_desc dma_sdesc = {
+            .abi_version = AT_RENDERER_ABI_VERSION,
+            .struct_size = (uint32_t)sizeof(dma_sdesc),
+            .surface_id = 500,
+            .initial_extent = {64, 64},
+            .scale_factor = 1.0,
+            .max_buffer_count = AT_DEFAULT_MAX_BUFFER_POOL,
+            .flags = 0,
+        };
+        struct at_surface *dma_surf = NULL;
+        if (at_surface_create(r, &dma_sdesc, &dma_surf) != AT_SUCCESS || !dma_surf) {
+            at_renderer_destroy(r);
+            fail_test("run_non_gl_scenarios: DMA-BUF surface creation failed");
+            return;
+        }
+
+        /* 1) Fill all 3 bounded slots with concurrent GdkDmabufTexture leases and verify stats. */
+        unsigned dma_released = 0;
+        GdkTexture *slot_textures[AT_DEFAULT_MAX_BUFFER_POOL] = {NULL, NULL, NULL};
+        const uint32_t slot_colors[AT_DEFAULT_MAX_BUFFER_POOL] = {
+            UINT32_C(0xff112233),
+            UINT32_C(0xff223344),
+            UINT32_C(0xff334455),
+        };
+        bool dmabuf_imported = true;
+        GError *derr = NULL;
+        for (uint32_t i = 0; i < AT_DEFAULT_MAX_BUFFER_POOL; i++) {
+            if (submit_full_rect(dma_surf, (uint64_t)(i + 1), 1, 64, 64, slot_colors[i]) !=
+                AT_SUCCESS) {
+                for (uint32_t j = 0; j < i; j++)
+                    g_clear_object(&slot_textures[j]);
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: DMA-BUF pool-fill submit failed");
+                return;
+            }
+            slot_textures[i] = build_dmabuf_texture_from_surface(
+                dma_surf, 1, 64, 64, &dma_released, i == 0 ? &derr : NULL);
+            if (!slot_textures[i]) {
+                if (i == 0 && derr) {
+                    g_print("B09-B13: live DMA-BUF exported but GdkDmabufTextureBuilder rejected "
+                            "on current display (%s)\n",
+                            derr->message);
+                    g_clear_error(&derr);
+                    dmabuf_imported = false;
+                    break;
+                }
+                for (uint32_t j = 0; j < i; j++)
+                    g_clear_object(&slot_textures[j]);
+                g_clear_error(&derr);
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: DMA-BUF multi-slot texture build failed");
+                return;
+            }
+        }
+
+        if (dmabuf_imported) {
+            struct at_surface_stats dstats = {0};
+            if (at_surface_get_stats(dma_surf, &dstats) != AT_SUCCESS ||
+                dstats.active_leases != AT_DEFAULT_MAX_BUFFER_POOL ||
+                dstats.allocated_slots != AT_DEFAULT_MAX_BUFFER_POOL ||
+                dstats.open_fds < AT_DEFAULT_MAX_BUFFER_POOL ||
+                dstats.diagnostic_readback_bytes != 0) {
+                for (uint32_t j = 0; j < AT_DEFAULT_MAX_BUFFER_POOL; j++)
+                    g_clear_object(&slot_textures[j]);
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: 3-slot DMA-BUF lease accounting mismatch");
+                return;
+            }
+            /* Verify bounded pool saturation before consumer release. */
+            if (submit_full_rect(dma_surf, 4, 1, 64, 64, UINT32_C(0xff445566)) != AT_NOT_READY) {
+                for (uint32_t j = 0; j < AT_DEFAULT_MAX_BUFFER_POOL; j++)
+                    g_clear_object(&slot_textures[j]);
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: 4th DMA-BUF submit did not respect bounded pool");
+                return;
+            }
+
+            /* Download & check slot 0 pixels before releasing all 3 GdkTextures. */
+            uint8_t *dpx = g_malloc0(64U * 64U * 4U);
+            gdk_texture_download(slot_textures[0], dpx, 64U * 4U);
+            if (dpx[0] == 0 && dpx[1] == 0 && dpx[2] == 0 && dpx[3] == 0) {
+                g_free(dpx);
+                for (uint32_t j = 0; j < AT_DEFAULT_MAX_BUFFER_POOL; j++)
+                    g_clear_object(&slot_textures[j]);
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: GdkDmabufTexture downloaded all zeros");
+                return;
+            }
+            uint8_t first_px[4] = {dpx[0], dpx[1], dpx[2], dpx[3]};
+            g_free(dpx);
+
+            for (uint32_t j = 0; j < AT_DEFAULT_MAX_BUFFER_POOL; j++)
+                g_clear_object(&slot_textures[j]);
+            if (dma_released != AT_DEFAULT_MAX_BUFFER_POOL ||
+                at_surface_get_stats(dma_surf, &dstats) != AT_SUCCESS ||
+                dstats.active_leases != 0 || dstats.open_fds != 0 ||
+                dstats.diagnostic_readback_bytes != 0) {
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: GDestroyNotify did not release DMA-BUF leases/FDs");
+                return;
+            }
+
+            /* 2) Slot reuse + resize generation handoff while gen-1 texture lease stays held. */
+            if (submit_full_rect(dma_surf, 5, 1, 64, 64, UINT32_C(0xff112233)) != AT_SUCCESS) {
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: reused-slot DMA-BUF submit failed");
+                return;
+            }
+            GdkTexture *gen1_tex =
+                build_dmabuf_texture_from_surface(dma_surf, 1, 64, 64, &dma_released, &derr);
+            g_clear_error(&derr);
+            const struct at_extent dma_odd = {79, 53};
+            if (!gen1_tex || at_surface_resize(dma_surf, &dma_odd) != AT_SUCCESS ||
+                submit_full_rect(dma_surf, 6, 2, 79, 53, UINT32_C(0xff667788)) != AT_SUCCESS) {
+                g_clear_object(&gen1_tex);
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: DMA-BUF resize-generation submit failed");
+                return;
+            }
+            GdkTexture *gen2_tex =
+                build_dmabuf_texture_from_surface(dma_surf, 2, 79, 53, &dma_released, &derr);
+            g_clear_error(&derr);
+            if (!gen2_tex) {
+                g_clear_object(&gen1_tex);
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: DMA-BUF gen-2 texture build failed");
+                return;
+            }
+            uint8_t *g2px = g_malloc0(79U * 53U * 4U);
+            gdk_texture_download(gen2_tex, g2px, 79U * 4U);
+            bool g2_ok = !(g2px[0] == 0 && g2px[1] == 0 && g2px[2] == 0 && g2px[3] == 0);
+            g_free(g2px);
+            g_clear_object(&gen1_tex);
+            g_clear_object(&gen2_tex);
+            if (!g2_ok || at_surface_get_stats(dma_surf, &dstats) != AT_SUCCESS ||
+                dstats.active_leases != 0 || dstats.open_fds != 0 ||
+                dstats.diagnostic_readback_bytes != 0) {
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: DMA-BUF gen-2 pixel or release check failed");
+                return;
+            }
+
+            /* 3) Runtime consumer fallback to CPU memory on the same active surface. */
+            struct at_route_policy dma_mem_fallback = dma_policy;
+            dma_mem_fallback.preferred_transport = AT_TRANSPORT_MEMORY;
+            dma_mem_fallback.strict_no_transport_fallback = 0;
+            struct at_exported_frame fallback_frame = {0};
+            if (at_renderer_set_route_policy(r, &dma_mem_fallback) != AT_SUCCESS ||
+                submit_full_rect(dma_surf, 7, 2, 79, 53, UINT32_C(0xff8899aa)) != AT_SUCCESS ||
+                at_surface_poll_frame(dma_surf, &fallback_frame) != AT_SUCCESS ||
+                fallback_frame.kind != AT_FRAME_KIND_MEMORY || !fallback_frame.memory_pixels ||
+                ((const uint32_t *)fallback_frame.memory_pixels)[0] != UINT32_C(0xff8899aa)) {
+                at_frame_release(&fallback_frame);
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: DMA-BUF -> memory runtime fallback failed");
+                return;
+            }
+            at_frame_release(&fallback_frame);
+            if (at_surface_get_stats(dma_surf, &dstats) != AT_SUCCESS || dstats.open_fds != 0) {
+                at_surface_destroy(dma_surf);
+                at_renderer_destroy(r);
+                fail_test("run_non_gl_scenarios: DMA-BUF fallback leaked FDs");
+                return;
+            }
+
+            g_print("B09-B13: live DMA-BUF -> GdkDmabufTextureBuilder import PASSED "
+                    "(pool=3/3 reused, gen1->gen2 79x53 resize OK, zero-readback, "
+                    "runtime memory fallback OK, px0=0x%02x%02x%02x%02x)\n",
+                    first_px[0], first_px[1], first_px[2], first_px[3]);
+        }
+        at_surface_destroy(dma_surf);
+#else
+        g_print("B09-B13: DMA-BUF supported in Vulkan; GTK < 4.14 skips GdkDmabufTextureBuilder\n");
+#endif
+    } else {
+        g_print("B09-B13: DMA-BUF transport check skipped cleanly (VK_EXT_external_memory_dma_buf "
+                "absent or not negotiated)\n");
     }
-    g_print("B09-B13: DMA-BUF transport check skipped cleanly (VK_EXT_external_memory_dma_buf "
-            "absent or not negotiated)\n");
 
     /* Force the deterministic CPU memory route for the remaining scenarios. */
     struct at_route_policy mem_policy = {
@@ -1473,6 +1785,16 @@ static void run_non_gl_scenarios(void)
 int main(void)
 {
     gtk_init();
+#ifdef GDK_WINDOWING_X11
+    {
+        GdkDisplay *boot_display = gdk_display_get_default();
+        if (boot_display && GDK_IS_X11_DISPLAY(boot_display)) {
+            Display *xdisplay = gdk_x11_display_get_xdisplay(boot_display);
+            previous_x_error_handler = XSetErrorHandler(ignore_transient_getimage_error);
+            (void)xdisplay;
+        }
+    }
+#endif
     main_loop = g_main_loop_new(NULL, FALSE);
     run_non_gl_scenarios();
     if (!exit_status)

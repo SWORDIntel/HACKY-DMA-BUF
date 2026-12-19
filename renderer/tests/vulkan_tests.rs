@@ -699,6 +699,23 @@ fn test_gpu_mask_batch_order_alpha_clip_and_preflight() {
     assert_eq!(&clipped[4..8], &[0, 0, 0, 0]);
     assert_eq!(&clipped[8..12], &[64, 128, 0, 192]);
 
+    // Distinct odd-sized masks must not read the previous descriptor's
+    // bytes or padding. The first starts offscreen; the last is fully clipped.
+    let left = AtTextRun { x: -1, color_rgba: u32::MAX, ..first };
+    let right = AtTextRun { x: 2, y: 1, color_rgba: u32::MAX, ..first };
+    let outside = AtTextRun { x: i32::MAX, ..left };
+    let odd = arxant_renderer::StoredGlyph {
+        width: 3,
+        data: vec![0, 255, 0],
+        ..glyph.clone()
+    };
+    let mixed = pipeline.render_glyph_masks_clipped(
+        &target, bg, &[(&left, &odd), (&right, &glyph), (&outside, &odd)], full,
+    ).unwrap();
+    assert_eq!(&mixed[..4], &[255; 4]);
+    assert_eq!(&mixed[4..20], &[0; 16]);
+    assert_eq!(&mixed[20..], &[255; 4]);
+
     let mut invalid = glyph.clone();
     invalid.format = AtGlyphFormat::ColorRgba8;
     assert_eq!(
@@ -712,7 +729,40 @@ fn test_gpu_mask_batch_order_alpha_clip_and_preflight() {
         .render_glyph_masks_clipped(&target, bg, &at_limit, full)
         .unwrap();
     assert_eq!(&fully_blended[4..8], &[255, 0, 0, 255]);
-    let overlong = vec![(&first, &glyph); 1025];
+    // The only visible masks straddle the descriptor-pool boundary. They
+    // must blend in order without an intervening clear or loss of clipping.
+    let mut spanning = vec![(&outside, &glyph); 1023];
+    spanning.extend([(&first, &wide), (&second, &wide)]);
+    assert_eq!(
+        pipeline
+            .render_glyph_masks_clipped(&target, bg, &spanning, partial)
+            .unwrap(),
+        clipped
+    );
+    spanning[1024] = (&second, &invalid);
+    assert_eq!(
+        pipeline.render_glyph_masks_clipped(&target, bg, &spanning, full),
+        Err(AtResult::InvalidArgument)
+    );
+    // Each batch fits in isolation but their total exceeds the 64 MiB budget.
+    let large = arxant_renderer::StoredGlyph {
+        width: 256,
+        height: 256,
+        data: vec![255; 256 * 256],
+        ..glyph.clone()
+    };
+    let oversized = vec![(&first, &large); 1025];
+    assert_eq!(
+        pipeline.render_glyph_masks_clipped(&target, bg, &oversized, full),
+        Err(AtResult::InvalidArgument)
+    );
+    let mut overlong = vec![(&outside, &glyph); 16 * 1024];
+    overlong[16 * 1024 - 1] = (&right, &glyph);
+    let last = pipeline
+        .render_glyph_masks_clipped(&target, bg, &overlong, full)
+        .unwrap();
+    assert_eq!(&last[20..], &[255; 4]);
+    overlong.push((&first, &glyph));
     assert_eq!(
         pipeline
             .render_glyph_masks_clipped(&target, bg, &overlong, full)
@@ -725,6 +775,42 @@ fn test_gpu_mask_batch_order_alpha_clip_and_preflight() {
             .err(),
         Some(AtResult::InvalidArgument)
     );
+    pipeline.destroy_target(&mut target);
+}
+
+#[test]
+#[ignore = "manual release-mode Vulkan scaling measurement; requires a GPU"]
+fn glyph_clip_scaling() {
+    let pipeline = VulkanPipelineFoundation::new(None, AtPixelFormat::Rgba8).unwrap();
+    let mut target = pipeline.create_target(1280, 720).unwrap();
+    let glyph = arxant_renderer::StoredGlyph {
+        width: 8,
+        height: 16,
+        bearing_x: 0,
+        bearing_y: 0,
+        format: AtGlyphFormat::MonochromeMask,
+        data: vec![255; 128],
+    };
+    let run = AtTextRun { color_rgba: u32::MAX, ..AtTextRun::default() };
+    for n in [1, 64, 128] {
+        let runs = vec![(&run, &glyph); n];
+        let mut reference = None;
+        for (width, height) in [(1280, 720), (8, 16)] {
+            let clip = AtRect { x: 0, y: 0, width, height };
+            let mut times = Vec::new();
+            for i in 0..6 {
+                let start = std::time::Instant::now();
+                let pixels = pipeline.render_glyph_masks_clipped(&target, 0, &runs, clip).unwrap();
+                if i > 0 {
+                    times.push(start.elapsed());
+                }
+                let expected = reference.get_or_insert_with(|| pixels.clone());
+                assert!(pixels == *expected);
+            }
+            times.sort();
+            println!("glyphs={n} clip={width}x{height} median={:?}", times[2]);
+        }
+    }
     pipeline.destroy_target(&mut target);
 }
 
@@ -1076,6 +1162,88 @@ fn test_capability_probing_reject_reasons_and_uuid_matching() {
 }
 
 #[test]
+fn test_opaque_fd_preferred_falls_forward_to_dmabuf_before_memory() {
+    let uuid = [0x24u8; 16];
+    let other_uuid = [0x42u8; 16];
+    let dmabuf_probe = VulkanProbeInfo {
+        vulkan_available: true,
+        device_uuid: uuid,
+        has_ext_memory_fd: true,
+        has_ext_semaphore_fd: true,
+        has_ext_memory_fd_entrypoints: true,
+        has_ext_semaphore_fd_entrypoints: true,
+        has_get_physical_device_properties2: true,
+        has_dedicated_allocation: true,
+        has_bidirectional_binary_semaphore: true,
+        requires_dedicated_allocation: false,
+        format_supported: true,
+        gl_internal_format: AT_GL_RGBA8,
+        image_tiling: AtImageTiling::Optimal as u32,
+        image_usage_flags: 0x17,
+        device_local_budget_bytes: 512 * 1024 * 1024,
+        host_staging_budget_bytes: 256 * 1024 * 1024,
+        device_lost: false,
+        accelerated_halted: false,
+        has_ext_memory_dma_buf: true,
+        has_ext_image_drm_format_modifier: true,
+        has_dmabuf_entrypoints: true,
+        dmabuf_supported: true,
+        has_sync_fd_semaphore: true,
+    };
+    // .vulkan route policy: opaque-FD preferred, NGL GTK renderer, no strict flags.
+    let vulkan_policy = AtRoutePolicy {
+        mode: AtRouteMode::Vulkan as u32,
+        content_backend: AtContentBackend::Vulkan as u32,
+        preferred_transport: AtTransportKind::OpaqueFdGl as u32,
+        gtk_renderer: AtGtkRendererKind::Ngl as u32,
+        ..AtRoutePolicy::default()
+    };
+
+    // GL consumer without GL_EXT_semaphore_fd and without a matching device
+    // UUID cannot import opaque-FD; the route must fall forward to DMA-BUF
+    // (Vulkan content, zero-copy) instead of dropping to memory.
+    let mut no_sem_gl = AtGlContextProbe {
+        gl_api_major: 4,
+        gl_api_minor: 6,
+        has_gl_ext_memory_object_fd: 1,
+        has_gl_ext_semaphore_fd: 0,
+        num_device_uuids: 1,
+        ..AtGlContextProbe::default()
+    };
+    no_sem_gl.device_uuids[0] = uuid;
+    let sem_caps = evaluate_capabilities(&dmabuf_probe, &vulkan_policy, Some(&no_sem_gl));
+    assert_eq!(sem_caps.opaque_fd_gl_supported, 0);
+    assert_eq!(sem_caps.reject_reason, AtCapabilityRejectReason::None as u32);
+    assert!(
+        sem_caps.reject_detail.iter().all(|&b| b == 0),
+        "accepted opaque-FD -> DMA-BUF fall-forward must not retain stale reject_detail"
+    );
+    assert_eq!(sem_caps.selected_content_backend, AtContentBackend::Vulkan as u32);
+    assert_eq!(sem_caps.selected_transport, AtTransportKind::Dmabuf as u32);
+
+    let mut mismatch_gl = no_sem_gl;
+    mismatch_gl.device_uuids[0] = other_uuid;
+    let mismatch_caps = evaluate_capabilities(&dmabuf_probe, &vulkan_policy, Some(&mismatch_gl));
+    assert_eq!(mismatch_caps.opaque_fd_gl_supported, 0);
+    assert_eq!(mismatch_caps.gl_uuid_matched, 0);
+    assert_eq!(mismatch_caps.selected_transport, AtTransportKind::Dmabuf as u32);
+
+    // Without a DMA-BUF-capable device the same route still lands on memory.
+    let mut no_dmabuf = dmabuf_probe.clone();
+    no_dmabuf.dmabuf_supported = false;
+    let mem_caps = evaluate_capabilities(&no_dmabuf, &vulkan_policy, Some(&no_sem_gl));
+    assert_eq!(mem_caps.selected_transport, AtTransportKind::Memory as u32);
+
+    // strict_no_transport_fallback pins the requested transport: no fall-forward.
+    let strict_policy = AtRoutePolicy {
+        strict_no_transport_fallback: 1,
+        ..vulkan_policy.clone()
+    };
+    let strict_caps = evaluate_capabilities(&dmabuf_probe, &strict_policy, Some(&no_sem_gl));
+    assert_eq!(strict_caps.selected_transport, AtTransportKind::Memory as u32);
+}
+
+#[test]
 fn test_vulkan_opaque_fd_export_and_reacquire_scaffolding() {
     let pipeline = match VulkanPipelineFoundation::new(None, AtPixelFormat::Rgba8) {
         Ok(p) => p,
@@ -1260,40 +1428,569 @@ fn test_dmabuf_probe_truthfulness_and_slot_target_gate() {
 
 #[test]
 fn test_dmabuf_export_on_capable_device() {
-    // llvmpipe (Lavapipe) advertises VK_EXT_external_memory_dma_buf; exercise the live
-    // export/render/release path when present, otherwise skip gracefully.
-    let pipeline = match VulkanPipelineFoundation::new(Some("llvmpipe"), AtPixelFormat::Rgba8) {
-        Ok(p) if p.context.dmabuf_supported => p,
-        _ => {
-            eprintln!("No DMA-BUF-capable device available; skipping live export test");
-            return;
-        }
+    // Exercise live DMA-BUF export/render/release on both the default hardware GPU
+    // (when VK_EXT_external_memory_dma_buf + linear modifier are supported) and llvmpipe.
+    let mut exercised = 0usize;
+    for pref in [None, Some("llvmpipe")] {
+        let pipeline = match VulkanPipelineFoundation::new(pref, AtPixelFormat::Rgba8) {
+            Ok(p) if p.context.dmabuf_supported => p,
+            Ok(p) => {
+                eprintln!(
+                    "Device {} lacks DMA-BUF linear export support (dma_buf_ext={} drm_mod_ext={} mem_fd={} sem_fd={}); skipping",
+                    p.context.device_name,
+                    p.context.has_ext_memory_dma_buf,
+                    p.context.has_ext_image_drm_format_modifier,
+                    p.context.has_ext_memory_fd,
+                    p.context.has_ext_semaphore_fd
+                );
+                continue;
+            }
+            Err(_) => continue,
+        };
+        eprintln!(
+            "Testing live DMA-BUF export on device: {}",
+            pipeline.context.device_name
+        );
+        let mut slot = match pipeline.create_dmabuf_slot_target(8, 8) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "{} DMA-BUF slot target creation failed ({err:?}); skipping",
+                    pipeline.context.device_name
+                );
+                continue;
+            }
+        };
+        assert_eq!(slot.plane_count, 1);
+        assert_eq!(slot.fourcc, DRM_FORMAT_ABGR8888);
+        let fd = pipeline.export_dmabuf_memory_fd(&slot).expect("dmabuf fd");
+        drop(fd);
+        pipeline
+            .render_to_dmabuf_slot(
+                &mut slot,
+                0xFF112233,
+                &[],
+                None,
+                &[],
+                &[],
+                AtRect {
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 8,
+                },
+            )
+            .expect("dmabuf render");
+        pipeline.destroy_dmabuf_slot_target(&mut slot);
+        exercised += 1;
+    }
+    assert!(
+        exercised >= 1,
+        "expected at least one DMA-BUF-capable Vulkan device (hardware or llvmpipe)"
+    );
+}
+
+#[test]
+fn test_dmabuf_modifier_and_fourcc_negotiation() {
+    assert_eq!(
+        order_dmabuf_modifier_candidates(&[]),
+        Vec::<Vec<u64>>::new()
+    );
+    assert_eq!(
+        order_dmabuf_modifier_candidates(&[DRM_FORMAT_MOD_INVALID]),
+        Vec::<Vec<u64>>::new()
+    );
+    assert_eq!(
+        order_dmabuf_modifier_candidates(&[0x1234, DRM_FORMAT_MOD_LINEAR, 0x1234, 0x5678]),
+        vec![vec![DRM_FORMAT_MOD_LINEAR], vec![0x1234, 0x5678]]
+    );
+    assert_eq!(
+        order_dmabuf_modifier_candidates(&[0x1234, DRM_FORMAT_MOD_INVALID, 0x5678]),
+        vec![vec![0x1234, 0x5678]]
+    );
+    assert_eq!(
+        pixel_format_to_drm_fourcc(AtPixelFormat::Rgba8),
+        Ok(DRM_FORMAT_ABGR8888)
+    );
+    assert_eq!(
+        pixel_format_to_drm_fourcc(AtPixelFormat::Bgra8),
+        Ok(DRM_FORMAT_ARGB8888)
+    );
+    assert_eq!(
+        pixel_format_to_drm_fourcc(AtPixelFormat::Unknown),
+        Err(AtResult::Unsupported)
+    );
+}
+
+#[test]
+fn test_startup_route_probe_auto_vulkan_opengl_and_reject_detail() {
+    let uuid = [0x55u8; 16];
+    let mut gl_probe = AtGlContextProbe {
+        gl_api_major: 4,
+        gl_api_minor: 6,
+        has_gl_ext_memory_object_fd: 1,
+        has_gl_ext_semaphore_fd: 1,
+        num_device_uuids: 1,
+        ..AtGlContextProbe::default()
     };
-    let mut slot = match pipeline.create_dmabuf_slot_target(8, 8) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("llvmpipe DMA-BUF slot target creation failed ({err:?}); skipping");
-            return;
-        }
+    gl_probe.device_uuids[0] = uuid;
+
+    let full_probe = VulkanProbeInfo {
+        vulkan_available: true,
+        device_uuid: uuid,
+        has_ext_memory_fd: true,
+        has_ext_semaphore_fd: true,
+        has_ext_memory_fd_entrypoints: true,
+        has_ext_semaphore_fd_entrypoints: true,
+        has_get_physical_device_properties2: true,
+        has_dedicated_allocation: true,
+        has_bidirectional_binary_semaphore: true,
+        requires_dedicated_allocation: false,
+        format_supported: true,
+        gl_internal_format: AT_GL_RGBA8,
+        image_tiling: AtImageTiling::Optimal as u32,
+        image_usage_flags: 0x17,
+        device_local_budget_bytes: 512 * 1024 * 1024,
+        host_staging_budget_bytes: 256 * 1024 * 1024,
+        device_lost: false,
+        accelerated_halted: false,
+        has_ext_memory_dma_buf: true,
+        has_ext_image_drm_format_modifier: true,
+        has_dmabuf_entrypoints: true,
+        dmabuf_supported: true,
+        has_sync_fd_semaphore: true,
     };
-    assert_eq!(slot.plane_count, 1);
-    let fd = pipeline.export_dmabuf_memory_fd(&slot).expect("dmabuf fd");
-    drop(fd);
-    pipeline
-        .render_to_dmabuf_slot(
-            &mut slot,
-            0xFF112233,
-            &[],
-            None,
-            &[],
-            &[],
-            AtRect {
-                x: 0,
-                y: 0,
-                width: 8,
-                height: 8,
-            },
-        )
-        .expect("dmabuf render");
-    pipeline.destroy_dmabuf_slot_target(&mut slot);
+
+    // Auto with DMA-BUF supported and no GL probe must select DMA-BUF and clear reject_detail.
+    let auto_no_gl = evaluate_capabilities(&full_probe, &AtRoutePolicy::default(), None);
+    assert_eq!(auto_no_gl.selected_content_backend, AtContentBackend::Vulkan as u32);
+    assert_eq!(auto_no_gl.selected_transport, AtTransportKind::Dmabuf as u32);
+    assert_eq!(auto_no_gl.reject_reason, AtCapabilityRejectReason::None as u32);
+    assert!(
+        auto_no_gl.reject_detail.iter().all(|&b| b == 0),
+        "accepted Auto/DMA-BUF route must not retain stale reject_detail"
+    );
+
+    // Explicit OpaqueFdGl with valid GL probe must select OpaqueFdGl (not Dmabuf).
+    let opaque_policy = AtRoutePolicy {
+        mode: AtRouteMode::Vulkan as u32,
+        content_backend: AtContentBackend::Vulkan as u32,
+        preferred_transport: AtTransportKind::OpaqueFdGl as u32,
+        ..AtRoutePolicy::default()
+    };
+    let opaque_ok = evaluate_capabilities(&full_probe, &opaque_policy, Some(&gl_probe));
+    assert_eq!(opaque_ok.selected_transport, AtTransportKind::OpaqueFdGl as u32);
+    assert_eq!(opaque_ok.reject_reason, AtCapabilityRejectReason::None as u32);
+
+    // Explicit OpaqueFdGl without GL probe must fall back to Memory (not silently Dmabuf)
+    // and preserve UnverifiableIdentity reject_reason.
+    let opaque_no_gl = evaluate_capabilities(&full_probe, &opaque_policy, None);
+    assert_eq!(opaque_no_gl.selected_transport, AtTransportKind::Memory as u32);
+    assert_eq!(
+        opaque_no_gl.reject_reason,
+        AtCapabilityRejectReason::UnverifiableIdentity as u32
+    );
+
+    // Explicit Dmabuf without entrypoints -> MissingEntrypoint.
+    let mut no_entry = full_probe.clone();
+    no_entry.dmabuf_supported = false;
+    no_entry.has_dmabuf_entrypoints = false;
+    let dmabuf_policy = AtRoutePolicy {
+        preferred_transport: AtTransportKind::Dmabuf as u32,
+        ..AtRoutePolicy::default()
+    };
+    let dmabuf_missing_ep = evaluate_capabilities(&no_entry, &dmabuf_policy, Some(&gl_probe));
+    assert_eq!(
+        dmabuf_missing_ep.reject_reason,
+        AtCapabilityRejectReason::MissingEntrypoint as u32
+    );
+    assert_eq!(dmabuf_missing_ep.selected_transport, AtTransportKind::Memory as u32);
+
+    // Explicit Dmabuf when Vulkan is unavailable and non-strict -> OpenGl backend + Memory.
+    let no_vk = evaluate_capabilities(&VulkanProbeInfo::default(), &dmabuf_policy, Some(&gl_probe));
+    assert_eq!(no_vk.selected_content_backend, AtContentBackend::OpenGl as u32);
+    assert_eq!(no_vk.selected_transport, AtTransportKind::Memory as u32);
+    assert_eq!(no_vk.reject_reason, AtCapabilityRejectReason::VulkanUnavailable as u32);
+
+    // OpenGl mode -> OpenGl backend + Memory + PolicyDisallowed.
+    let gl_policy = AtRoutePolicy {
+        mode: AtRouteMode::OpenGl as u32,
+        ..AtRoutePolicy::default()
+    };
+    let gl_caps = evaluate_capabilities(&full_probe, &gl_policy, Some(&gl_probe));
+    assert_eq!(gl_caps.selected_content_backend, AtContentBackend::OpenGl as u32);
+    assert_eq!(gl_caps.selected_transport, AtTransportKind::Memory as u32);
+    assert_eq!(gl_caps.reject_reason, AtCapabilityRejectReason::PolicyDisallowed as u32);
+}
+
+#[test]
+fn test_dmabuf_per_slot_lifecycle_reacquire_and_resize_reuse() {
+    use arxant_renderer::surface::{RendererAccounting, ResourceStore, Surface};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, RwLock};
+
+    let ctx = [None, Some("llvmpipe")]
+        .into_iter()
+        .find_map(|pref| VulkanContext::new(pref).ok().filter(|c| c.dmabuf_supported))
+        .expect("expected at least one DMA-BUF-capable Vulkan device (hardware or llvmpipe)");
+    let ctx = Arc::new(ctx);
+
+    let desc = AtSurfaceDesc {
+        abi_version: AT_RENDERER_ABI_VERSION,
+        struct_size: std::mem::size_of::<AtSurfaceDesc>() as u32,
+        surface_id: 701,
+        initial_extent: AtExtent { width: 16, height: 16 },
+        scale_factor: 1.0,
+        max_buffer_count: AT_DEFAULT_MAX_BUFFER_POOL,
+        flags: 0,
+    };
+    let resources = Arc::new(RwLock::new(ResourceStore::default()));
+    let accounting = Arc::new(RendererAccounting::default());
+    let mut surface = Surface::new_for_renderer(
+        &desc,
+        Some(ctx),
+        true,  // require_vulkan
+        false, // use_opaque_fd
+        false, // require_opaque_fd
+        true,  // use_dmabuf
+        true,  // require_dmabuf
+        true,  // strict_no_backend_fallback
+        true,  // strict_no_transport_fallback
+        resources,
+        accounting.clone(),
+    )
+    .expect("dmabuf surface creation");
+
+    let bg = AtBgRect {
+        rect: AtRect { x: 0, y: 0, width: 16, height: 16 },
+        color_rgba: 0xFF224466,
+    };
+    let batch = AtDrawBatch {
+        abi_version: AT_RENDERER_ABI_VERSION,
+        struct_size: std::mem::size_of::<AtDrawBatch>() as u32,
+        sequence: 0,
+        resize_generation: 1,
+        clip_rect: AtRect::default(),
+        bg_rect_count: 1,
+        bg_rects: &bg,
+        text_run_count: 0,
+        text_runs: std::ptr::null(),
+        image_run_count: 0,
+        image_runs: std::ptr::null(),
+        damage_count: 0,
+        damage_rects: std::ptr::null(),
+    };
+
+    // Fill all 3 bounded slots and lease them concurrently.
+    let mut leases = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(surface.submit(&batch), Ok(()));
+        let lease = surface.poll_dmabuf_frame().expect("dmabuf lease");
+        assert_eq!(lease.num_planes, 1);
+        assert!(lease.plane_fds[0].is_some());
+        leases.push(lease);
+    }
+    assert_eq!(leases[0].slot_index, 0);
+    assert_eq!(leases[1].slot_index, 1);
+    assert_eq!(leases[2].slot_index, 2);
+    assert_eq!(accounting.open_fds.load(Ordering::Acquire), 3);
+    assert_eq!(surface.submit(&batch), Err(AtResult::NotReady));
+
+    // Complete & drop lease 0 -> slot 0 becomes reusable and exercises needs_reacquire.
+    let l0 = leases.remove(0);
+    let completion = AtConsumerCompletion {
+        surface_id: l0.surface_id,
+        resize_generation: l0.resize_generation,
+        allocation_generation: l0.allocation_generation,
+        sequence: l0.sequence,
+        lease_id: l0.lease_id,
+        slot_index: l0.slot_index,
+        cancelled: 0,
+        sync_kind: AtSyncHandleKind::None as u32,
+        sync_fd: -1,
+        ..AtConsumerCompletion::default()
+    };
+    assert_eq!(surface.notify_consumer_done(&completion), Ok(()));
+    drop(l0);
+    assert_eq!(accounting.open_fds.load(Ordering::Acquire), 2);
+    assert!(surface.dmabuf_targets[0].as_ref().unwrap().needs_reacquire);
+
+    // Re-submit & re-poll slot 0 cleanly.
+    assert_eq!(surface.submit(&batch), Ok(()));
+    let l0_reused = surface.poll_dmabuf_frame().expect("reused slot 0 dmabuf lease");
+    assert_eq!(l0_reused.slot_index, 0);
+    assert_eq!(accounting.open_fds.load(Ordering::Acquire), 3);
+
+    // Resize while l0_reused and leases[0..2] (slots 1 & 2) are leased:
+    // old targets must stay retired while leased, and new generation renders cleanly.
+    assert_eq!(surface.resize(&AtExtent { width: 32, height: 24 }), Ok(()));
+    assert_eq!(surface.retired_dmabuf_targets.len(), 3);
+    let stats_after_resize = surface.stats();
+    assert_eq!(stats_after_resize.resize_generation, 2);
+    assert_eq!(stats_after_resize.active_leases, 3);
+    assert!(stats_after_resize.old_generation_bytes_retained > 0);
+
+    let bg_gen2 = AtBgRect {
+        rect: AtRect { x: 0, y: 0, width: 32, height: 24 },
+        color_rgba: 0xFF88AA22,
+    };
+    let batch_gen2 = AtDrawBatch {
+        resize_generation: 2,
+        bg_rects: &bg_gen2,
+        ..batch
+    };
+    assert_eq!(surface.submit(&batch_gen2), Ok(()));
+    let gen2_lease = surface.poll_dmabuf_frame().expect("gen2 dmabuf lease");
+    assert_eq!(gen2_lease.resize_generation, 2);
+    assert_eq!(gen2_lease.extent, AtExtent { width: 32, height: 24 });
+
+    // Drop old generation leases -> retired_dmabuf_targets are reclaimed on next submit
+    // even while gen2_lease remains active!
+    drop(l0_reused);
+    drop(leases);
+    assert_eq!(surface.submit(&batch_gen2), Ok(()));
+    assert!(
+        surface.retired_dmabuf_targets.is_empty(),
+        "retired targets must be reclaimed as soon as their own leases drop"
+    );
+    let gen2_lease2 = surface.poll_dmabuf_frame().expect("second gen2 lease");
+    drop(gen2_lease);
+    drop(gen2_lease2);
+    assert_eq!(accounting.open_fds.load(Ordering::Acquire), 0);
+    assert_eq!(surface.stats().active_leases, 0);
+    assert_eq!(surface.stats().old_generation_bytes_retained, 0);
+}
+
+#[test]
+fn test_late_consumer_import_failure_downgrades_existing_surface_to_memory() {
+    use arxant_renderer::*;
+    use std::ffi::CString;
+    use std::ptr;
+
+    let mut pref_cstr: Option<CString> = None;
+    for pref in [None, Some("llvmpipe")] {
+        if VulkanContext::new(pref).is_ok_and(|c| c.dmabuf_supported) {
+            pref_cstr = pref.map(|s| CString::new(s).unwrap());
+            break;
+        }
+    }
+
+    unsafe {
+        let rdesc = AtRendererDesc {
+            abi_version: AT_RENDERER_ABI_VERSION,
+            struct_size: std::mem::size_of::<AtRendererDesc>() as u32,
+            flags: 0,
+            _reserved: 0,
+            preferred_device: pref_cstr.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        };
+        let mut renderer: *mut AtRenderer = ptr::null_mut();
+        assert_eq!(at_renderer_create(&rdesc, &mut renderer), AtResult::Success);
+
+        let mut caps = AtRendererCapabilities::default();
+        assert_eq!(
+            at_renderer_query_capabilities(renderer, ptr::null(), &mut caps),
+            AtResult::Success
+        );
+
+        let sdesc = AtSurfaceDesc {
+            abi_version: AT_RENDERER_ABI_VERSION,
+            struct_size: std::mem::size_of::<AtSurfaceDesc>() as u32,
+            surface_id: 702,
+            initial_extent: AtExtent { width: 8, height: 8 },
+            scale_factor: 1.0,
+            max_buffer_count: AT_DEFAULT_MAX_BUFFER_POOL,
+            flags: AT_SURFACE_FLAG_MAILBOX_COALESCE,
+        };
+        let mut surface: *mut AtSurface = ptr::null_mut();
+        assert_eq!(at_surface_create(renderer, &sdesc, &mut surface), AtResult::Success);
+
+        let bg = AtBgRect {
+            rect: AtRect { x: 0, y: 0, width: 8, height: 8 },
+            color_rgba: u32::from_ne_bytes([12, 34, 56, 255]),
+        };
+        let batch = AtDrawBatch {
+            abi_version: AT_RENDERER_ABI_VERSION,
+            struct_size: std::mem::size_of::<AtDrawBatch>() as u32,
+            sequence: 1,
+            resize_generation: 1,
+            clip_rect: AtRect::default(),
+            bg_rect_count: 1,
+            bg_rects: &bg,
+            text_run_count: 0,
+            text_runs: ptr::null(),
+            image_run_count: 0,
+            image_runs: ptr::null(),
+            damage_count: 0,
+            damage_rects: ptr::null(),
+        };
+
+        assert_eq!(at_surface_submit(surface, &batch), AtResult::Success);
+        let mut frame = std::mem::zeroed::<AtExportedFrame>();
+        assert_eq!(at_surface_poll_frame(surface, &mut frame), AtResult::Success);
+        if caps.dmabuf_supported == 1 {
+            assert_eq!(frame.kind, AtFrameKind::Dmabuf as u32);
+            assert_eq!(frame.num_planes, 1);
+            assert!(frame.planes[0].fd >= 0);
+            for unused in &frame.planes[1..] {
+                assert_eq!(unused.fd, -1, "unused DMA-BUF planes must carry fd == -1");
+            }
+        }
+        at_frame_release(&mut frame);
+
+        // Queue one more GPU frame, then simulate late consumer-import failure by
+        // downgrading renderer route policy to Memory on the existing surface.
+        let batch2 = AtDrawBatch { sequence: 2, ..batch };
+        assert_eq!(at_surface_submit(surface, &batch2), AtResult::Success);
+
+        let mem_policy = AtRoutePolicy {
+            preferred_transport: AtTransportKind::Memory as u32,
+            ..AtRoutePolicy::default()
+        };
+        assert_eq!(at_renderer_set_route_policy(renderer, &mem_policy), AtResult::Success);
+
+        // Any queued GPU-only frame is evicted cleanly (NotReady) rather than returning
+        // Unsupported or leaking FDs, and the very next submit yields a Memory frame.
+        let poll_after_downgrade = at_surface_poll_frame(surface, &mut frame);
+        if caps.dmabuf_supported == 1 {
+            assert_eq!(poll_after_downgrade, AtResult::NotReady);
+        } else {
+            assert_eq!(poll_after_downgrade, AtResult::Success);
+            at_frame_release(&mut frame);
+        }
+
+        let batch3 = AtDrawBatch { sequence: 3, ..batch };
+        assert_eq!(at_surface_submit(surface, &batch3), AtResult::Success);
+        assert_eq!(at_surface_poll_frame(surface, &mut frame), AtResult::Success);
+        assert_eq!(frame.kind, AtFrameKind::Memory as u32);
+        assert!(!frame.memory_pixels.is_null());
+        assert_eq!(frame.memory_size, 8 * 8 * 4);
+        let pixels = std::slice::from_raw_parts(frame.memory_pixels as *const u8, frame.memory_size);
+        assert_eq!(&pixels[..4], &[12, 34, 56, 255]);
+        at_frame_release(&mut frame);
+
+        let mut rstats = AtRendererStats::default();
+        assert_eq!(at_renderer_get_stats(renderer, &mut rstats), AtResult::Success);
+        assert_eq!(rstats.open_fds, 0);
+
+        at_surface_destroy(surface);
+        at_renderer_destroy(renderer);
+    }
+}
+
+#[test]
+fn test_renderer_loss_recovers_to_host_memory_without_replaying_turns() {
+    use arxant_renderer::surface::{RendererAccounting, ResourceStore, Surface};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, RwLock};
+
+    let ctx = match [Some("llvmpipe"), None]
+        .into_iter()
+        .find_map(|pref| {
+            VulkanContext::new(pref)
+                .ok()
+                .filter(|c| !c.is_nvidia_device() || c.dmabuf_supported)
+        }) {
+        Some(c) => Arc::new(c),
+        None => return,
+    };
+
+    let desc = AtSurfaceDesc {
+        abi_version: AT_RENDERER_ABI_VERSION,
+        struct_size: std::mem::size_of::<AtSurfaceDesc>() as u32,
+        surface_id: 703,
+        initial_extent: AtExtent { width: 8, height: 8 },
+        scale_factor: 1.0,
+        max_buffer_count: AT_DEFAULT_MAX_BUFFER_POOL,
+        flags: AT_SURFACE_FLAG_MAILBOX_COALESCE,
+    };
+    let resources = Arc::new(RwLock::new(ResourceStore::default()));
+    let accounting = Arc::new(RendererAccounting::default());
+    let mut surface = Surface::new_for_renderer(
+        &desc,
+        Some(Arc::clone(&ctx)),
+        false, // require_vulkan
+        false, // use_opaque_fd
+        false, // require_opaque_fd
+        ctx.dmabuf_supported,
+        false, // require_dmabuf
+        false, // strict_no_backend_fallback
+        false, // strict_no_transport_fallback
+        Arc::clone(&resources),
+        Arc::clone(&accounting),
+    )
+    .expect("recoverable surface creation");
+
+    let bg1 = AtBgRect {
+        rect: AtRect { x: 0, y: 0, width: 8, height: 8 },
+        color_rgba: u32::from_ne_bytes([10, 20, 30, 255]),
+    };
+    let batch1 = AtDrawBatch {
+        abi_version: AT_RENDERER_ABI_VERSION,
+        struct_size: std::mem::size_of::<AtDrawBatch>() as u32,
+        sequence: 1,
+        resize_generation: 1,
+        clip_rect: AtRect::default(),
+        bg_rect_count: 1,
+        bg_rects: &bg1,
+        text_run_count: 0,
+        text_runs: std::ptr::null(),
+        image_run_count: 0,
+        image_runs: std::ptr::null(),
+        damage_count: 0,
+        damage_rects: std::ptr::null(),
+    };
+    assert_eq!(surface.submit(&batch1), Ok(()));
+    if surface.use_dmabuf {
+        let lease = surface.poll_dmabuf_frame().expect("initial dmabuf lease");
+        drop(lease);
+    } else {
+        let lease = surface.poll_frame().expect("initial memory lease");
+        drop(lease);
+    }
+
+    let mut strict_surface = Surface::new_for_renderer(
+        &AtSurfaceDesc { surface_id: 704, ..desc },
+        Some(Arc::clone(&ctx)),
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        resources,
+        accounting,
+    )
+    .expect("strict surface creation");
+    assert!(surface.vulkan_pipeline.is_some());
+    assert!(strict_surface.vulkan_pipeline.is_some());
+
+    // Simulate GPU device loss; subsequent turn must recover in-place on host CPU
+    // memory without replaying batch1 or dropping the surface.
+    ctx.force_device_lost_flag.store(true, Ordering::Release);
+
+    let bg2 = AtBgRect {
+        rect: AtRect { x: 0, y: 0, width: 8, height: 8 },
+        color_rgba: u32::from_ne_bytes([90, 120, 150, 255]),
+    };
+    let batch2 = AtDrawBatch {
+        sequence: 2,
+        bg_rects: &bg2,
+        ..batch1
+    };
+    assert_eq!(surface.submit(&batch2), Ok(()));
+    assert!(!surface.use_dmabuf);
+    assert!(surface.vulkan_pipeline.is_none());
+    let recovered = surface.poll_frame().expect("recovered host memory frame");
+    assert_eq!(recovered.sequence, 2);
+    assert_eq!(&recovered.memory_pixels[..4], &[90, 120, 150, 255]);
+    drop(recovered);
+
+    let stats = surface.stats();
+    assert_eq!(stats.quarantined_slots, 0);
+    assert_eq!(stats.device_bytes_allocated, 0);
+    assert_eq!(stats.open_fds, 0);
+
+    // Strict surface refuses fallback and returns DeviceLost.
+    assert_eq!(strict_surface.submit(&batch2), Err(AtResult::DeviceLost));
 }

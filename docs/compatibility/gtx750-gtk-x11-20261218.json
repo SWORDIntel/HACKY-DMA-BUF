@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "gtx750-gtk-x11-20261218",
+  "date": "2026-12-18",
+  "gpu": "NVIDIA GeForce GTX 750",
+  "driver": "NVIDIA 550.163.01 on Linux 7.0.14-33-pve",
+  "session": "x11",
+  "compositor": "unknown",
+  "consumer": "GTK 4.18.6",
+  "transport": "opaque_fd_gl",
+  "scope": "gtk-handoff",
+  "outcome": "pass",
+  "evidence": [
+    "docs/compatibility/2026-12-18-post-reboot-handoff.md (4/4 hardened-harness runs, W4 GL probe ext mem=1 sem=1 uuids=1 opaque_fd=1, W0-C opaque=4)"
+  ],
+  "notes": "Post-reboot re-run on the 2026-12-11 baseline's follow-up checklist. Four consecutive runs passed window pixels, GTK download, resize generations and exact once-per-lease release. Native DMA-BUF skipped: the selected device exposes no exportable modifier. Memory scenarios pass. No Ghostty launch, Wayland acceptance or direct scanout is claimed."
+}

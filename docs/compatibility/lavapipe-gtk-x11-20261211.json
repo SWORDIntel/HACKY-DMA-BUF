@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "lavapipe-gtk-x11-20261211",
+  "date": "2026-12-11",
+  "gpu": "CPU Vulkan (llvmpipe, LLVM 19.1.7, 256 bits)",
+  "driver": "Mesa Lavapipe 25.0.7-2+deb13u1 on Linux 7.0.14-30-pve",
+  "session": "x11",
+  "compositor": "unknown",
+  "consumer": "GTK 4.18.6",
+  "transport": "dmabuf",
+  "scope": "gtk-handoff",
+  "outcome": "pass",
+  "evidence": [
+    "docs/compatibility/2026-12-11-pre-reboot-driver-baseline.md (Lavapipe X11 handoff and device query digests)"
+  ],
+  "notes": "With the Lavapipe Vulkan ICD selected, GTK imported one 64x64 AB24 buffer with linear modifier 0; all 4096 downloaded pixels matched. The other harness scenarios used memory, not DMA-BUF. This is CPU Vulkan producer evidence, not physical GPU export, native NVIDIA DMA-BUF, Wayland, full Ghostty, or direct scanout."
+}
