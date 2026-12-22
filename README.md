@@ -7,8 +7,21 @@ Reusable reference implementation and methodology for presenting offscreen **Vul
 first-class `DMA-BUF` (`GdkDmabufTextureBuilder`) when available and automatic per-frame `Memory`
 (`GdkMemoryTexture`) fallback.
 
-Extracted and generalized from `/home/john/Documents/hax` after closing Phase 1 (`AT-02` /
-`W0`–`W5`) and Phase 2 (`AT-03` live X11 opaque-FD + OpenGL runtime switching).
+Extracted and generalized from an internal Linux terminal GPU-interop project (ARXANT) after
+closing Phase 1 (`AT-02` / `W0`–`W5`) and Phase 2 (`AT-03` live X11 opaque-FD + OpenGL runtime
+switching).
+
+## Compatibility Snapshot (Verified Evidence)
+
+Each row reflects an evidence-scoped test run under [`docs/compatibility/`](docs/compatibility/) —
+never an inferred cross-session guarantee:
+
+| Device / Producer | Session / Compositor | Transport | Result | Record |
+| --- | --- | --- | --- | --- |
+| NVIDIA GeForce GTX 750 (`550.163.01`) | X11 (`GTK 4.18.6`) | `OPAQUE_FD_GL` | **Pass (4/4)** | [`gtx750-gtk-x11-20261218.json`](docs/compatibility/gtx750-gtk-x11-20261218.json) |
+| Mesa Lavapipe (CPU Vulkan) | X11 (`GTK 4.18.6`) | `DMA-BUF` | **Pass (4/4)** | [`lavapipe-gtk-x11-20261218.json`](docs/compatibility/lavapipe-gtk-x11-20261218.json) |
+| Mesa Lavapipe (CPU Vulkan) | Wayland (`weston 14.0.2` headless) | `DMA-BUF` | **Pass (3/3)** | [`lavapipe-weston-headless-20261218.json`](docs/compatibility/lavapipe-weston-headless-20261218.json) |
+| NVIDIA GeForce GTX 750 (`550.163.01`) | Wayland (`weston 14.0.2` headless) | `Memory` (host comp.) | **Pass (3/3)** | [`gtx750-weston-headless-20261218.json`](docs/compatibility/gtx750-weston-headless-20261218.json) |
 
 ## Mission: keep capable hardware useful
 
@@ -201,3 +214,7 @@ X11 results into inferred Wayland/other-compositor compatibility.
 
 The [ARXANT interop updates](renderer/README.md#arxant-interop-updates) preserve
 both the C ABI and the pinned Ghostty base. Full terminal acceptance remains open.
+
+## License
+
+Licensed under the [SWORD Restricted Source Licence v1.2 (SRSL-1.2)](LICENSE).
